@@ -587,6 +587,36 @@ class DesktopTests(unittest.TestCase):
         self.assertIn('osascript -e quit app "Claude"', log.read_text())
         self.assertEqual(len(self.h.cards_of("acctB", "orgB")), 2)
 
+    def quit_with_ssh_doing(self, script):
+        """`desktop --quit --reopen` with one host whose ssh first runs `script` on this machine, as
+        if done while the helpers restart."""
+        log = self.h.fake_desktop(NOT_AN_ANCESTOR)
+        self.assertEqual(self.h.relay("remote", "add", "devbox").returncode, 0)
+        ssh = self.h.bin / "ssh"
+        ssh.write_text(f"#!/bin/sh\n{script}\nexit 0\n")
+        ssh.chmod(ssh.stat().st_mode | stat.S_IEXEC)
+        self.h.login("acctB", "orgB")
+        return log, self.h.relay("desktop", "--quit", "--reopen")
+
+    def test_desktop_opened_during_the_copy_is_reported(self):
+        log, r = self.quit_with_ssh_doing(f"rm -f '{self.h.root / 'desktop-quit'}'")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"Claude Desktop opened again (PID {NOT_AN_ANCESTOR}) while the sessions were being copied",
+                      r.stdout)
+        self.assertIn("Quit it with Cmd+Q and run again.", r.stdout)
+        self.assertNotIn("Done.", r.stdout)
+        self.assertNotIn("open -a", log.read_text())  # it is open already
+        self.assertEqual(len(self.h.cards_of("acctB", "orgB")), 2)  # the copy itself went through
+
+    def test_check_after_the_copy_fails_closed_when_pgrep_errors(self):
+        broken = self.h.bin / "pgrep"
+        log, r = self.quit_with_ssh_doing(f"printf '#!/bin/sh\\nexit 3\\n' > '{broken}'")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Could not check that Claude Desktop stayed closed while the sessions were being copied "
+                      "(pgrep exited with code 3)", r.stdout)
+        self.assertIn("If it is open, quit it with Cmd+Q and run again.", r.stdout)
+        self.assertNotIn("open -a", log.read_text())
+
     def test_running_check_fails_closed_when_pgrep_errors(self):
         self.h.fake_desktop(NOT_AN_ANCESTOR)
         self.h.login("acctB", "orgB")

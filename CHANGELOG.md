@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.3.5 — 2026-11-30
+
+- `claude-relay desktop` now checks, after copying, that Claude Desktop stayed closed. If something
+  opened the app while the sessions were being copied, the app may have loaded part of the session
+  list and none of the copied scheduled tasks. `desktop` then says so, does not reopen it, and exits
+  with an error. Quit the app with Cmd+Q and run it again. If `pgrep` fails at that point, it fails
+  the same way.
+- For `watch`, that counts as a failed move, so it tries again 5 minutes later. Once no session has
+  written for a minute, it quits the app, finishes the copy and writes the resume task while the app
+  is closed. Until now `watch` wrote the resume task into an app that was already running. The app
+  never saw it, so the sessions stopped on the limit stayed stopped until the next restart.
+
 ## 2.3.4 — 2026-11-26
 
 - `claude-relay desktop` (and so `watch`) now fills in the settings an account's copy of a recurring

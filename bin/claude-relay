@@ -43,7 +43,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "2.3.4"
+__version__ = "2.3.5"
 
 PROG = "claude-relay"
 HOME = Path.home()
@@ -1780,6 +1780,21 @@ def cmd_desktop(args):
     if args.dry_run:
         say("Dry run finished.", "white")
     else:
+        if args.quit or not (args.ignore_running or args.dest_root):  # it was closed when the copy began
+            # Opened during the copy, the app may have loaded the folder half-written; it saves its own
+            # view when it quits, and a scheduled task written after it loaded does not run.
+            try:
+                back = desktop_running()
+            except DesktopCheckError as e:
+                say(f"Could not check that Claude Desktop stayed closed while the sessions were being copied "
+                    f"({e}).", "yellow")
+                say("If it is open, quit it with Cmd+Q and run again.", "yellow")
+                return 1
+            if back:
+                say(f"Claude Desktop opened again (PID {', '.join(back)}) while the sessions were being copied, "
+                    "so it may not show all of them or their scheduled tasks.", "yellow")
+                say("Quit it with Cmd+Q and run again.", "yellow")
+                return 1
         total = len(list(dest.glob("local_*.json")))
         say(f"Done. This account's Code tab now has {total} session card(s).", "white")
         if args.reopen:

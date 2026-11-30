@@ -229,7 +229,10 @@ owns it.
 3. It sends a notification: *"work hit its weekly limit until Thu 22 Oct 17:00. Sign Claude Desktop
    in to home."*
 4. When Claude Desktop is signed in to another account and no session has written for a minute, it
-   quits the app, moves the sessions, restarts the helpers on your hosts and reopens the app.
+   quits the app, moves the sessions, restarts the helpers on your hosts and reopens the app. If the
+   app opens again before the move is done, `watch` counts the move as failed and tries again 5
+   minutes later: once no session has written for a minute, it quits the app again and finishes.
+   Leave the app closed until it reopens, or the retry quits it under you.
 5. It resumes the sessions that stopped on the limit. Before reopening the app, it lists them in
    `~/.config/claude-relay/resume.json` and registers a one-time Claude Desktop scheduled task,
    already due, so the app runs it as it opens. The task sends each session `resume_prompt`, 10 at a
@@ -441,6 +444,11 @@ host use Claude Desktop's helper there. Add the host with `claude-relay remote a
 
 **"Claude Desktop is still running"** — The app rewrites its session list when it exits. Use
 `--quit`, or quit with **Cmd+Q** (closing the window only hides it).
+
+**"Claude Desktop opened again … while the sessions were being copied"** — Something opened the
+app while `desktop` was still writing, so it may have loaded part of the session list and none of
+the copied scheduled tasks. Quit it with **Cmd+Q** and run `desktop` again; `watch` does this on
+its own 5 minutes later.
 
 **"Could not check whether Claude Desktop is running"** — `pgrep` is missing or failed, so
 `desktop` cannot tell if the app is open and copies nothing. Quit Claude Desktop with **Cmd+Q**,

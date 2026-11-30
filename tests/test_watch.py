@@ -66,9 +66,11 @@ class WatchHome(FakeHome):
 
     def fake_remote_ssh(self):
         """ssh that runs the command against the fake remote HOME; `pkill` is only logged. A script in
-        `during-ssh` runs once on this machine first, as if typed while `watch` waits on ssh."""
+        `during-ssh` runs once on this machine first, as if typed while `watch` waits on ssh. One in
+        `during-pkill` runs once when the helpers are restarted, in the middle of a move."""
         log = self.root / "ssh.log"
         during = self.root / "during-ssh"
+        during_pkill = self.root / "during-pkill"
         script = self.bin / "ssh"
         script.write_text(
             "#!/bin/sh\n"
@@ -77,7 +79,8 @@ class WatchHome(FakeHome):
             f"echo \"$host $*\" >> '{log}'\n"
             f"if [ -e '{during}' ]; then sh '{during}' < /dev/null; rm -f '{during}'; fi\n"
             "case \"$*\" in\n"
-            "  *pkill*) cat > /dev/null ;;\n"
+            f"  *pkill*) if [ -e '{during_pkill}' ]; then sh '{during_pkill}' < /dev/null; rm -f '{during_pkill}'; fi\n"
+            "           cat > /dev/null ;;\n"
             f"  *) HOME='{self.remote}' exec sh -c \"$*\" ;;\n"
             "esac\n")
         script.chmod(script.stat().st_mode | stat.S_IEXEC)
@@ -577,6 +580,33 @@ class WatchTests(unittest.TestCase):
         r = self.h.watch()
         self.assertIn("waiting to reach devbox", r.stdout)
         self.assertEqual(self.h.cards_of("acctB", "orgB"), [])
+
+    def test_desktop_opened_during_the_move_is_moved_again(self):
+        # As on 2026-11-29: the app came back while the helpers restarted on the host, loaded the
+        # account's scheduled tasks before the resume task was written, and never ran it.
+        (self.h.root / "during-pkill").write_text(f"rm -f '{self.h.root / 'desktop-quit'}'\n")
+        r = self.switch_after_limit(quiet=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"Claude Desktop opened again (PID {NOT_AN_ANCESTOR}) while the sessions were being "
+                      "copied", r.stdout)
+        self.assertIn("Could not move the sessions; trying again in 5 min.", r.stdout)
+        self.assertNotIn("Sessions moved to", r.stdout)
+        self.assertIsNone(self.h.tasks_of("acctB", "orgB"))  # no resume task the running app would miss
+        st = self.h.state()
+        self.assertEqual(st["watch"]["restored"], "acctA")
+        st["watch"].pop("retry_at")  # skip the 5-minute wait
+        self.h.write_state(st)
+        old = time.time() - 120
+        for path in self.h.projects.glob("*.jsonl"):
+            os.utime(path, (old, old))
+        again = self.h.watch()
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(self.desktop_log.read_text().count('osascript -e quit app "Claude"'), 2)
+        self.assertIn("1 session(s) stopped on the limit. List: ", again.stdout)
+        self.assertEqual(self.h.state()["watch"]["restored"], "acctB")
+        self.assertEqual([t["id"] for t in self.h.tasks_of("acctB", "orgB")["scheduledTasks"]],
+                         ["claude-relay-resume"])
+        self.assertEqual(sorted(c["cliSessionId"] for c in self.h.cards_of("acctB", "orgB")), ["S1", "S2", "S3"])
 
     def test_gives_up_after_three_failed_moves(self):
         self.first_pass()

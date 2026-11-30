@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.3.6 — 2026-11-30
+
+- `watch` no longer marks Claude Desktop's account when a `claude` that a Code-tab session started
+  itself hits a limit, such as `claude -p` run from the session's Bash tool. That `claude` inherits
+  the `claude-desktop` entrypoint but not Claude Desktop's token: it signs in with that machine's own
+  login, often another account. Until now its limit marked the account Claude Desktop used, so
+  `claude-relay run` refused an account that had credit until the other account's reset.
+  - Such a transcript starts with a `derived-from` line whose `via` is `subprocess`. `watch` reads
+    that line, so the SSH hosts need no update.
+  - A wrong mark made before 2.3.6 stays until `claude-relay reset NAME`.
+
 ## 2.3.5 — 2026-11-30
 
 - `claude-relay desktop` now checks, after copying, that Claude Desktop stayed closed. If something

@@ -43,7 +43,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "2.3.5"
+__version__ = "2.3.6"
 
 PROG = "claude-relay"
 HOME = Path.home()
@@ -1814,9 +1814,25 @@ RESTORE_RETRY = 300   # wait this long after a failed move before trying again
 RESTORE_ATTEMPTS = 3  # then stop asking Claude Desktop to quit, and say how to do it by hand
 
 
+def started_by_subprocess(path):
+    """True when another session started this transcript's `claude` as a subprocess, such as a
+    `claude -p` run from a Code-tab session's Bash tool. It inherits CLAUDE_CODE_ENTRYPOINT but not
+    Claude Desktop's token, so it signs in with that machine's own login. Claude Code (verified with
+    2.1.330) writes the transcript's first line as {"type": "derived-from", "sessions": [{"via":
+    "subprocess", ...}]}; a session Claude Desktop starts has "via": "launch"."""
+    try:
+        with open(path, "rb") as f:
+            first = json.loads(f.readline(65536))
+    except Exception:
+        return False
+    return (isinstance(first, dict) and first.get("type") == "derived-from"
+            and any(isinstance(s, dict) and s.get("via") == "subprocess" for s in first.get("sessions") or []))
+
+
 def scan_transcripts(projects_root, since, check=()):
     """What `watch` needs from one machine's transcripts:
-    - events: usage-limit errors in Claude Desktop sessions written since `since`;
+    - events: usage-limit errors in Claude Desktop sessions written since `since`, leaving out a
+      `claude` another session started as a subprocess, whose limit is another account's;
     - latest_write: when a Claude Desktop session last wrote (among transcripts changed since `since`);
     - stopped: the `check` sessions whose last turn still ends on a usage-limit error."""
     check = set(check)
@@ -1831,7 +1847,8 @@ def scan_transcripts(projects_root, since, check=()):
         if mtime < since and cli not in check:
             continue
         entries = transcript_entries(path, 400000)
-        if cli in check:
+        child = started_by_subprocess(path)
+        if cli in check and not child:
             last = next((o for o in reversed(entries) if o.get("type") == "assistant"), None)
             if last is not None and limit_from_entry(last):
                 stopped.append(cli)
@@ -1839,6 +1856,8 @@ def scan_transcripts(projects_root, since, check=()):
             continue
         if next((o.get("entrypoint") for o in reversed(entries) if o.get("entrypoint")), None) == "claude-desktop":
             latest = max(latest, mtime)
+        if child:
+            continue  # its writes are the session's activity, but its limits are not Claude Desktop's
         for o in entries:
             if o.get("entrypoint") != "claude-desktop":
                 continue

@@ -343,6 +343,31 @@ class WatchTests(unittest.TestCase):
         self.assertEqual({name: m["until"] for name, m in st["exhausted"].items()},
                          {"acctA": resets_a, "acctB": resets_b})
 
+    def test_a_claude_started_by_a_session_is_not_the_desktop_account(self):
+        # `claude -p` run from a Code-tab session's Bash tool inherits CLAUDE_CODE_ENTRYPOINT but not
+        # Claude Desktop's token: it signs in with the host's own login, which may be another account.
+        self.h.relay("remote", "add", "devbox")
+        self.first_pass()
+        t = time.time()
+        st = self.h.state()  # a mark from 2.3.5 left this child pending
+        st["watch"]["pending"] = [{"host": "devbox", "cli": "C1", "account": "acctA", "ts": t - 60}]
+        self.h.write_state(st)
+
+        def header(cli, via):  # the first line Claude Code 2.1.330 writes
+            return {"type": "derived-from", "v": 1, "sessionId": cli,
+                    "sessions": [{"type": "claude_code_session", "id": "S1", "via": via, "started": cli}]}
+        padding = {"type": "api-request-blob", "blob": "x" * 410000}  # the header is not in the read tail
+        resets_child, resets_launched = int(t + 7200), int(t + 3600)  # the later reset would win
+        self.h.transcript("C1", [header("C1", "subprocess"), padding, user_entry(t),
+                                 limit_entry(t + 1, resets_child)], age=1, remote=True)
+        self.h.transcript("L1", [header("L1", "launch"), user_entry(t), limit_entry(t + 1, resets_launched)],
+                          age=1, remote=True)
+        r = self.h.watch()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        st = self.h.state()
+        self.assertEqual({name: m["until"] for name, m in st["exhausted"].items()}, {"acctA": resets_launched})
+        self.assertEqual([p["cli"] for p in st["watch"]["pending"]], ["L1"])
+
     def test_publishes_the_claude_desktop_account_everywhere(self):
         self.h.relay("accounts", "link", "work", "acctA")
         self.h.relay("remote", "add", "devbox")

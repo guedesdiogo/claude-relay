@@ -400,7 +400,11 @@ Remote helpers live in `~/.claude/remote/` on each SSH host.
 **`watch`** looks for turns that failed on the usage limit: transcript entries with
 `"entrypoint": "claude-desktop"`, `"error": "rate_limit"` and `"quotaLimits": {"status": "rejected",
 "resetsAt": …}` (verified with Claude Code 2.1.299). Temporary capacity errors are ignored, and so
-are terminal sessions, which `claude-relay run` already handles. Each error belongs to the account
+are terminal sessions, which `claude-relay run` already handles. So is a `claude` that a session
+started itself, such as `claude -p` from its Bash tool: it inherits the `claude-desktop` entrypoint
+but not Claude Desktop's token, and signs in with that machine's own login. Its transcript starts
+with `{"type": "derived-from", "sessions": [{"via": "subprocess", …}]}` (verified with Claude Code
+2.1.330). Each error belongs to the account
 that holds the session's newest card: a session that was running when Claude Desktop switched
 accounts keeps the old account's token until it restarts, and only that account's card follows it.
 With no card, or the same activity in two accounts, it belongs to the account Claude Desktop was

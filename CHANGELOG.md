@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.3.7 — 2026-12-02
+
+- `watch` now moves the sessions after an account switch even while Claude Desktop re-syncs old
+  transcripts. Claude Desktop rewrites its local copies of an SSH host's transcripts as it syncs
+  them, often a hundred subagent transcripts a minute whose newest entry is days old. `watch` took
+  each rewrite as a session writing, so it kept "waiting until no session has written for 60 s" and
+  never moved the sessions.
+  - A transcript now counts as written only when both its file and its newest entry are recent.
+  - A session that is really writing still holds the move, as before.
+  - `watch` sends this script to the SSH hosts on each pass, so the hosts need no update.
+
 ## 2.3.6 — 2026-11-30
 
 - `watch` no longer marks Claude Desktop's account when a `claude` that a Code-tab session started

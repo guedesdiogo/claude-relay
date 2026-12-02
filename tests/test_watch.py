@@ -596,6 +596,34 @@ class WatchTests(unittest.TestCase):
         self.assertNotIn("osascript", self.desktop_log.read_text() if self.desktop_log.exists() else "")
         self.assertEqual(self.h.cards_of("acctB", "orgB"), [])
 
+    def test_old_transcripts_rewritten_by_a_sync_do_not_hold_the_move(self):
+        # As on 2026-12-01: Claude Desktop re-synced subagent transcripts from an SSH host, so their
+        # files changed every minute while their newest entry was days old.
+        self.h.relay("remote", "add", "devbox")
+        self.first_pass()
+        self.h.desktop_login("acctB")
+        (self.h.cards / "acctB" / "orgB").mkdir(parents=True)
+        synced = self.h.projects.parent / "ssh-devbox-1"
+        synced.mkdir()
+        t = time.time()
+        old = dict(reply_entry(t - 3 * 86400), sessionId="S2", isSidechain=True)
+
+        def rewrite():
+            (synced / "agent-a1.jsonl").write_text(json.dumps(old) + "\n")
+            self.h.transcript("agent-a2", [old], age=1, remote=True)
+        rewrite()
+        self.h.transcript("S3", [user_entry(t), reply_entry(t)], age=1)  # a session still writing
+        r = self.h.watch()
+        self.assertIn("waiting until no session has written", r.stdout)
+        quiet = time.time() - 120
+        os.utime(self.h.projects / "S3.jsonl", (quiet, quiet))
+        rewrite()
+        r = self.h.watch()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("waiting until no session has written", r.stdout)
+        self.assertIn("Sessions moved to acctB", r.stdout)
+        self.assertEqual(self.h.state()["watch"]["restored"], "acctB")
+
     def test_restore_waits_for_unreachable_hosts(self):
         self.h.relay("remote", "add", "devbox")
         self.first_pass()

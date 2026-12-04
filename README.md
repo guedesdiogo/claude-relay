@@ -498,7 +498,7 @@ touch your real Claude data.
 `## x.y.z` section to `CHANGELOG.md`, and push to `main`. The
 [release workflow](.github/workflows/release.yml) runs the tests, creates the tag and the GitHub
 Release, publishes the npm package to GitHub Packages and renders the Homebrew formula. With a
-`HOMEBREW_TAP_TOKEN` secret (a fine-grained token with Contents read/write on
+`HOMEBREW_TAP_DEPLOY_KEY` secret (the private half of an SSH deploy key with write access on
 `guedesdiogo/homebrew-tap`), it also updates the tap.
 
 ---

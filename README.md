@@ -157,7 +157,8 @@ signs in with the machine's own login, often another account: `claude -p` from a
 Bash tool (Claude Desktop gives its sessions its token, not the commands they run), `env claude …`,
 a script. To put every `claude` started from a shell on the account Claude Desktop uses, add this
 line on the Mac and on each SSH host, to `~/.zshenv` (zsh reads it in every shell, including the
-ones the Bash tool starts) or to `~/.bashrc` (bash):
+ones the Bash tool starts) or to `~/.bashrc` (bash reads it in interactive shells and in commands run
+over ssh; for other `bash -c` shells, point `BASH_ENV` at it):
 
 ```bash
 [ -r ~/.config/claude-relay/claude.env ] && . ~/.config/claude-relay/claude.env
@@ -169,7 +170,7 @@ each shell starts, it reads that account's token from the machine's own store (K
 `tokens/`), so every machine needs the token (`claude-relay accounts add NAME` there). After copying
 the sessions, `desktop` says for the Mac and for each host whether a new shell uses that account,
 and what to fix when it does not. Shells already open keep the token they started with. Turn it off
-with `claude-relay config follow_desktop false`.
+with `claude-relay config follow_desktop false`: the next `watch` pass removes `claude.env`.
 
 ---
 
@@ -450,7 +451,9 @@ The Claude Desktop file format was worked out by observation and may change in a
 
 - Tokens are stored in the macOS Keychain (service `claude-relay`) or in files readable only by
   you. claude-relay only ever hands them to the Claude Code process it starts, through its
-  environment.
+  environment. If your shells load `claude.env` (Terminal, step 4), every program started from
+  those shells gets the token of the account Claude Desktop uses in `CLAUDE_CODE_OAUTH_TOKEN`, not
+  only `claude`. Leave the line out if you run tools from that shell that you do not trust with it.
 - `claude-relay accounts add` hides the token while you paste it, and on macOS the token is passed
   to the Keychain through standard input, so it never shows up in the process list.
 - A token from `claude setup-token` can only make model requests and lasts one year. If one leaks,

@@ -16,9 +16,15 @@
     account. When it does not, it says why: no token for the account there, `claude.env` not
     loaded, or a later line setting another token. The old note about the `claude` login now
     appears only when the shells there do not follow Claude Desktop.
-  - Off with `follow_desktop false`. Nothing changes for users with no claude-relay accounts.
+  - Off with `follow_desktop false`, and the next `watch` pass removes `claude.env`. Nothing changes
+    for users with no claude-relay accounts.
+  - Every program started from a shell that loads `claude.env` gets the token, not only `claude`
+    (README, Security).
   - `watch` sends this script to the hosts, so they write `claude.env` without an update. The
     Mac needs 2.4.0.
+- `desktop` no longer hands its standard input to the `ssh` that restarts the helpers on the hosts,
+  and it points `claude.env` only on the hosts that answered, so a host that is down costs one
+  timeout instead of two.
 - README: why a session continued in another account cannot use its earlier thinking.
 
 ## 2.3.7 — 2026-12-02

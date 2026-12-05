@@ -600,6 +600,16 @@ class DesktopTests(unittest.TestCase):
                                capture_output=True, text=True, env=self.h.env())
         self.assertEqual(shell.stdout, "unset")  # not work's token, which is another account
 
+    def test_turning_follow_desktop_off_removes_claude_env(self):
+        self.h.add_account("work", TOKEN_W, "acctB")
+        self.h.desktop_login("acctB")
+        (self.h.cards / "acctB" / "orgB").mkdir(parents=True)
+        self.assertEqual(self.h.run("--existing-cards-only").returncode, 0)
+        self.assertTrue(self.h.claude_env().exists())
+        self.assertEqual(self.h.relay("config", "follow_desktop", "false").returncode, 0)
+        self.assertEqual(self.h.relay("watch", "--once").returncode, 0)
+        self.assertFalse(self.h.claude_env().exists())  # shells go back to their own login
+
     def test_dry_run_leaves_claude_env_alone(self):
         self.h.add_account("work", TOKEN_W, "acctB")
         self.h.desktop_login("acctB")

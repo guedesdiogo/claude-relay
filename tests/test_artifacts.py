@@ -1,0 +1,86 @@
+"""End-to-end tests for the artifacts index that `watch` keeps, and `claude-relay artifacts`."""
+import json
+import time
+import unittest
+
+from test_desktop import NOT_AN_ANCESTOR
+from test_watch import WatchHome
+
+
+def art(name, at_ms):
+    return {"url": f"https://claude.ai/artifact/{name}", "title": name.title(), "updatedAt": at_ms}
+
+
+class ArtifactsTests(unittest.TestCase):
+    def setUp(self):
+        self.h = WatchHome()
+        self.h.desktop_login("acctA")
+        self.h.fake_desktop(NOT_AN_ANCESTOR)
+        self.ssh_log = self.h.fake_remote_ssh()
+        self.assertEqual(self.h.relay("accounts", "link", "genesis", "acctA").returncode, 0)
+        self.watch()  # starts watch's history: genesis from now on
+        self.t = int(time.time() * 1000) + 1000
+
+    def tearDown(self):
+        self.h.cleanup()
+
+    def watch(self):
+        r = self.h.watch()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def files(self, remote=False):
+        d = (self.h.remote if remote else self.h.root) / ".config" / "claude-relay"
+        return json.loads((d / "artifacts.json").read_text()), (d / "artifacts.html").read_text()
+
+    def test_index_follows_the_cards(self):
+        self.h.add_card("acctA", "orgA", "S1", title="report", publishedArtifacts=[art("one", self.t), art("old", 1000)])
+        self.h.add_card("acctA", "orgA", "S2", title="gone", publishedArtifacts=[art("two", self.t)])
+        self.h.add_card("acctB", "orgB", "S1", title="report", publishedArtifacts=[art("one", self.t - 1)])
+        self.watch()
+        data, page = self.files()
+        self.assertEqual(sorted(data["items"]), ["https://claude.ai/artifact/one", "https://claude.ai/artifact/two"])
+        self.assertEqual(data["items"]["https://claude.ai/artifact/one"]["owner"], "genesis")
+        self.assertIn("claude-relay artifacts shared https://claude.ai/artifact/one", page)
+        self.assertNotIn("artifact/old", page)  # before watch's history: owner unknown
+        # The session is deleted, and the artifact leaves the index.
+        (self.h.cards / "acctA" / "orgA" / "deleted_local_S2").write_text("")
+        self.watch()
+        self.assertEqual(list(self.files()[0]["items"]), ["https://claude.ai/artifact/one"])
+
+    def test_shared_marks_and_emails(self):
+        self.h.add_card("acctA", "orgA", "S1", publishedArtifacts=[art("one", self.t), art("two", self.t)])
+        self.watch()
+        self.assertEqual(self.h.relay("artifacts", "email", "great", "great@example.com").returncode, 0)
+        r = self.h.relay("artifacts", "shared", "https://claude.ai/artifact/one")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = self.h.relay("artifacts").stdout
+        self.assertIn("artifacts.html", out)
+        self.assertIn("genesis: Two · https://claude.ai/artifact/two", out)
+        self.assertNotIn("artifact/one", out)
+        page = self.files()[1]
+        self.assertIn("great@example.com", page)
+        self.assertIn("open all pending (1)", page)
+        self.assertEqual(self.h.relay("artifacts", "shared", "--all", "genesis").returncode, 0)
+        self.assertIn("No artifact is pending.", self.h.relay("artifacts").stdout)
+        self.assertNotEqual(self.h.relay("artifacts", "shared", "https://claude.ai/artifact/nope").returncode, 0)
+
+    def test_host_gets_the_index_and_its_marks_come_back(self):
+        self.h.relay("remote", "add", "devbox")
+        self.h.add_card("acctA", "orgA", "S1", publishedArtifacts=[art("one", self.t), art("two", self.t)])
+        self.watch()
+        data, page = self.files(remote=True)
+        self.assertEqual(len(data["items"]), 2)
+        self.assertIn("artifact/two", page)
+        r = self.h.relay_on_host("artifacts", "shared", "https://claude.ai/artifact/two")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.watch()
+        self.assertEqual(list(self.files()[0]["shared"]), ["https://claude.ai/artifact/two"])
+        # The host's page has the mark too after the next pass; only the "Updated" line may differ.
+        self.watch()
+        strip = lambda page: [l for l in page.splitlines() if not l.startswith("<p>Updated")]
+        self.assertEqual(strip(self.files()[1]), strip(self.files(remote=True)[1]))
+        self.assertIn('<td class="shared">', self.files()[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

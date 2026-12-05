@@ -18,6 +18,8 @@ Use several Claude subscriptions as one, without losing your sessions.
                                    account exhausted everywhere, tell you to switch Claude
                                    Desktop, then move the sessions once you have.
   claude-relay service ...         Run `watch` in the background (launchd agent, macOS).
+  claude-relay artifacts ...       List published artifacts by the account that owns them (kept by
+                                   `watch` in artifacts.html) and mark them shared.
   claude-relay config ...          Show or change settings (threshold, continue prompt...).
 
 The `desktop` command is a macOS port of restore-code-tab-sessions.ps1 from
@@ -29,6 +31,7 @@ format was worked out by observation and may change in any update.
 """
 import argparse
 import getpass
+import html
 import json
 import os
 import plistlib
@@ -44,7 +47,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 PROG = "claude-relay"
 HOME = Path.home()
@@ -67,6 +70,8 @@ RUNS_DIR = RELAY_HOME / "runs"
 TOKENS_DIR = RELAY_HOME / "tokens"
 RESUME_FILE = RELAY_HOME / "resume.json"
 WATCH_LOG = RELAY_HOME / "watch.log"
+ARTIFACTS_FILE = RELAY_HOME / "artifacts.json"
+ARTIFACTS_HTML = RELAY_HOME / "artifacts.html"
 CLAUDE_ENV = RELAY_HOME / "claude.env"  # sourced by the shell startup files: `claude` there follows Claude Desktop
 KEYCHAIN_SERVICE = "claude-relay"
 LAUNCH_LABEL = "io.github.guedesdiogo.claude-relay"
@@ -2024,6 +2029,14 @@ def internal_sync(payload):
     out = scan_transcripts(DEFAULT_PROJECTS, float(p["since"]), p.get("check") or []) if "since" in p else {}
     if p.get("terminal"):
         out["terminal"], out["claude_env"] = terminal_status(cfg, p["desktop"]), home_path(CLAUDE_ENV)
+    if isinstance(p.get("artifacts"), dict):
+        a = p["artifacts"]
+
+        def upd_artifacts(d):
+            d["items"] = a.get("items") if isinstance(a.get("items"), dict) else {}
+            d["emails"] = a.get("emails") if isinstance(a.get("emails"), dict) else {}
+            merge_shared(d, a.get("shared"))
+        out["artifacts_shared"] = save_artifacts(upd_artifacts)["shared"]
     out["exhausted"], out["cleared"] = st["exhausted"], st["cleared"]
     sys.stdout.write(json.dumps(out) + "\n")
     return 0
@@ -2232,6 +2245,8 @@ def watch_pass(cfg):
     for p in pending:
         check.setdefault(p["host"], []).append(p["cli"])
 
+    arts = save_artifacts(lambda d: d.update(items=scan_artifacts(cfg, DEFAULT_CARDS, history)))
+
     # SSH hosts first: Claude Desktop may keep a local copy of a remote session's transcript.
     merged = {"exhausted": dict(st["exhausted"]), "cleared": dict(st["cleared"])}
     marks, cleared = merged["exhausted"], merged["cleared"]
@@ -2243,6 +2258,7 @@ def watch_pass(cfg):
             payload["active"] = active
         if account:
             payload["desktop"] = desktop_key(cfg, account)  # `run` on the host follows it
+        payload["artifacts"] = arts  # the host writes the same index; its shared marks come back
         reply, err = remote_sync(host, payload)
         if reply is None:
             wsay(f"Could not reach {host} ({err}).", "yellow")
@@ -2250,6 +2266,8 @@ def watch_pass(cfg):
             continue
         results[host] = reply
         since[host] = now
+        if reply.get("artifacts_shared"):
+            save_artifacts(lambda d: merge_shared(d, reply["artifacts_shared"]))
         merge_marks(merged, reply)
     results["local"] = scan_transcripts(DEFAULT_PROJECTS, max(0, (since.get("local") or now) - SCAN_OVERLAP),
                                         check.get("local", []))
@@ -2377,6 +2395,172 @@ def watch_pass(cfg):
             s["desktop"], s["desktop_at"] = desktop_key(cfg, account), time.time()
         s["watch"] = w
     update_state(upd)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Artifacts index: which account owns each published artifact, and whether it is shared yet
+# ---------------------------------------------------------------------------
+def load_artifacts():
+    data = load_json(ARTIFACTS_FILE)
+    data = data if isinstance(data, dict) else {}
+    out = {}
+    for key in ("items", "shared", "emails"):
+        out[key] = data.get(key) if isinstance(data.get(key), dict) else {}
+    return out
+
+
+def merge_shared(data, shared):
+    """Add another machine's shared marks ({url: time}) to `data`'s; marks are only ever added."""
+    for url, at in (shared or {}).items():
+        if isinstance(at, (int, float)) and url not in data["shared"]:
+            data["shared"][url] = at
+
+
+def scan_artifacts(cfg, cards_root, history):
+    """{url: {owner, title, session, updatedAt}} for every artifact in a Code-tab card that is not
+    deleted. Like foreign_artifacts, an artifact belongs to the account Claude Desktop was signed in to
+    at its updatedAt; one from before `watch`'s history has no known owner and is left out. The same
+    session's card in several accounts lists the same artifacts: the newest entry wins."""
+    items = {}
+    deleted = {}
+    for path in iter_cards(cards_root):
+        card = load_json(path)
+        if not isinstance(card, dict):
+            continue
+        gone = deleted.get(path.parent)
+        if gone is None:
+            gone = deleted[path.parent] = set(deleted_ids(path.parent))
+        if card.get("sessionId") in gone or str(card.get("sessionId") or "").replace("local_", "", 1) in gone \
+                or card.get("cliSessionId") in gone:
+            continue
+        for entry in card.get("publishedArtifacts") or []:
+            if not (isinstance(entry, dict) and isinstance(entry.get("updatedAt"), (int, float))
+                    and isinstance(entry.get("url"), str) and entry["url"].startswith("https://")):
+                continue
+            owner = desktop_account_at(history, entry["updatedAt"] / 1000)
+            if not owner or entry["updatedAt"] <= (items.get(entry["url"]) or {}).get("updatedAt", -1):
+                continue
+            items[entry["url"]] = {"owner": desktop_key(cfg, owner), "title": entry.get("title") or "untitled",
+                                   "session": card.get("title") or card.get("cliSessionId") or "",
+                                   "updatedAt": entry["updatedAt"]}
+    return items
+
+
+def save_artifacts(update):
+    """Apply `update` to artifacts.json under the lock, drop marks of artifacts no longer listed, and
+    write artifacts.json and artifacts.html. Returns the data written."""
+    with Locked():
+        data = load_artifacts()
+        update(data)
+        data["shared"] = {u: t for u, t in data["shared"].items() if u in data["items"]}
+        write_json(ARTIFACTS_FILE, data)
+        write_text_atomic(ARTIFACTS_HTML, artifacts_html(data))
+    return data
+
+
+def write_text_atomic(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def shared_command(link):
+    return f"{PROG} artifacts shared {shlex.quote(link)}"
+
+
+def artifacts_html(data):
+    esc = html.escape
+    items, shared, emails = data["items"], data["shared"], data["emails"]
+    owners = sorted({i["owner"] for i in items.values()} | set(emails))
+    tabs, panels = [], []
+    for n, owner in enumerate(owners):
+        mine = sorted(((u, i) for u, i in items.items() if i["owner"] == owner),
+                      key=lambda x: -x[1]["updatedAt"])
+        pending = [u for u, _ in mine if u not in shared]
+        others = [(a, emails[a]) for a in sorted(emails) if a != owner and emails[a]]
+        tabs.append(f'<button class="tab" data-tab="{n}">{esc(owner)} '
+                    f'<span class="count">{len(pending)}/{len(mine)}</span></button>')
+        rows = []
+        for url, i in mine:
+            date = datetime.fromtimestamp(i["updatedAt"] / 1000).strftime("%Y-%m-%d %H:%M")
+            if url in shared:
+                state = '<td class="shared">shared</td><td></td>'
+            else:
+                cmd = shared_command(url)
+                state = (f'<td class="pending">pending</td><td><code>{esc(cmd)}</code> '
+                         f'<button class="copy" data-copy="{esc(cmd)}">copy</button></td>')
+            rows.append(f'<tr><td><a href="{esc(url)}" target="_blank" rel="noopener">{esc(i["title"])}</a>'
+                        f'<div class="session">{esc(i["session"])}</div></td><td>{date}</td>{state}</tr>')
+        mails = "".join(f'<li>{esc(a)}: <code>{esc(e)}</code> <button class="copy" data-copy="{esc(e)}">copy'
+                        f'</button></li>' for a, e in others) or \
+            f"<li>No emails yet. Add one with <code>{PROG} artifacts email &lt;account&gt; &lt;address&gt;</code>.</li>"
+        open_all = (f'<button class="open-all" data-urls="{esc(json.dumps(pending))}">open all pending '
+                    f'({len(pending)})</button> <code>{esc(PROG)} artifacts shared --all {esc(owner)}</code>'
+                    if pending else "<p>Nothing pending.</p>")
+        panels.append(f'<section class="panel" data-tab="{n}"><h2>Share with</h2><ul>{mails}</ul>{open_all}'
+                      f'<table><tr><th>Artifact</th><th>Updated</th><th>State</th><th></th></tr>{"".join(rows)}'
+                      f'</table></section>')
+    body = "".join(tabs) + "".join(panels) if owners else "<p>No artifacts yet.</p>"
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>claude-relay · artifacts</title>
+<style>
+body{{font:14px -apple-system,system-ui,sans-serif;margin:2em;color:#222}}
+.tab{{font:inherit;padding:.4em .9em;border:1px solid #ccc;background:#f6f6f6;cursor:pointer}}
+.tab.on{{background:#fff;border-bottom-color:#fff;font-weight:600}}
+.count{{color:#888;font-weight:normal}}
+.panel{{display:none;border:1px solid #ccc;padding:1em;margin-top:-1px}}.panel.on{{display:block}}
+table{{border-collapse:collapse;width:100%;margin-top:1em}}td,th{{text-align:left;padding:.35em .6em;
+border-bottom:1px solid #eee;vertical-align:top}}.session{{color:#888;font-size:12px}}
+.pending{{color:#b35900;font-weight:600}}.shared{{color:#2a7a2a}}code{{font-size:12px}}
+</style></head><body>
+<h1>Artifacts by owning account</h1>
+<p>Updated {datetime.now():%Y-%m-%d %H:%M} by {esc(PROG)} {__version__}. Share each pending artifact with the
+other accounts on claude.ai, then mark it with the command next to it.</p>
+{body}
+<script>
+const tabs=[...document.querySelectorAll('.tab')],panels=[...document.querySelectorAll('.panel')];
+function show(n){{tabs.forEach(t=>t.classList.toggle('on',t.dataset.tab==n));
+panels.forEach(p=>p.classList.toggle('on',p.dataset.tab==n));location.hash=n;}}
+tabs.forEach(t=>t.onclick=()=>show(t.dataset.tab));
+if(tabs.length)show(location.hash.slice(1)||tabs[0].dataset.tab);
+document.querySelectorAll('.copy').forEach(b=>b.onclick=()=>navigator.clipboard.writeText(b.dataset.copy)
+.then(()=>{{b.textContent='copied';setTimeout(()=>b.textContent='copy',1200);}}));
+document.querySelectorAll('.open-all').forEach(b=>b.onclick=()=>JSON.parse(b.dataset.urls)
+.forEach(u=>window.open(u,'_blank','noopener')));
+</script></body></html>
+"""
+
+
+def cmd_artifacts(args):
+    data = load_artifacts()
+    if args.action == "email":
+        if not (args.target and args.extra):
+            die(f"Usage: {PROG} artifacts email <account> <address>")
+        save_artifacts(lambda d: d["emails"].__setitem__(args.target, args.extra))
+        say(f"{args.target}: {args.extra}", "green")
+        return 0
+    if args.action == "shared":
+        if args.all:
+            urls = [u for u, i in data["items"].items() if i["owner"] == args.all]
+        elif args.target:
+            urls = [args.target] if args.target in data["items"] else []
+        else:
+            die(f"Usage: {PROG} artifacts shared <link> | --all <account>")
+        if not urls:
+            die(f"No artifact matches {args.all or args.target}. See `{PROG} artifacts`.")
+        now = time.time()
+        save_artifacts(lambda d: d["shared"].update({u: d["shared"].get(u) or now for u in urls}))
+        say(f"Marked {len(urls)} artifact(s) shared.", "green")
+        return 0
+    say(f"{ARTIFACTS_HTML}", "white")
+    pending = sorted(((i["owner"], i["title"], u) for u, i in data["items"].items() if u not in data["shared"]))
+    if not pending:
+        say("No artifact is pending.", "green")
+    for owner, title, url in pending:
+        say(f"  {owner}: {title} · {url}", "yellow")
     return 0
 
 
@@ -2574,6 +2758,12 @@ def build_parser():
     wat.add_argument("--interval", type=int, default=WATCH_INTERVAL, metavar="SECONDS",
                      help=f"seconds between passes (default {WATCH_INTERVAL})")
 
+    art = sub.add_parser("artifacts", help="list published artifacts by owning account; mark them shared")
+    art.add_argument("action", nargs="?", choices=["list", "shared", "email"], default="list")
+    art.add_argument("target", nargs="?", metavar="LINK|ACCOUNT")
+    art.add_argument("extra", nargs="?", metavar="ADDRESS")
+    art.add_argument("--all", metavar="ACCOUNT", help="with `shared`: every artifact of this account")
+
     svc = sub.add_parser("service", help="run `watch` in the background (launchd agent, macOS)")
     svc.add_argument("action", choices=["install", "uninstall", "status"])
 
@@ -2644,6 +2834,8 @@ def main(argv=None):
         return cmd_watch(args)
     if args.command == "service":
         return cmd_service(args)
+    if args.command == "artifacts":
+        return cmd_artifacts(args)
     ap.print_help()
     return 1
 

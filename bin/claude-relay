@@ -2245,7 +2245,11 @@ def watch_pass(cfg):
     for p in pending:
         check.setdefault(p["host"], []).append(p["cli"])
 
-    arts = save_artifacts(lambda d: d.update(items=scan_artifacts(cfg, DEFAULT_CARDS, history, d["items"])))
+    try:  # the index must never stop the limits below
+        arts = save_artifacts(lambda d: d.update(items=scan_artifacts(cfg, DEFAULT_CARDS, history, d["items"])))
+    except Exception as e:
+        wsay(f"Could not update the artifacts index: {e!r}", "yellow")
+        arts = None
 
     # SSH hosts first: Claude Desktop may keep a local copy of a remote session's transcript.
     merged = {"exhausted": dict(st["exhausted"]), "cleared": dict(st["cleared"])}
@@ -2266,11 +2270,14 @@ def watch_pass(cfg):
         results[host] = reply
         since[host] = now
         # Its own call, so a list too long for one ssh argument never stops the marks above.
-        areply, aerr = remote_sync(host, {"artifacts": arts})
+        areply, aerr = remote_sync(host, {"artifacts": arts}) if arts else ({}, None)
         if areply is None:
             wsay(f"Could not send the artifacts index to {host} ({aerr}).", "yellow")
         elif areply.get("artifacts_shared"):
-            save_artifacts(lambda d: merge_shared(d, areply["artifacts_shared"]))
+            try:
+                save_artifacts(lambda d: merge_shared(d, areply["artifacts_shared"]))
+            except Exception as e:
+                wsay(f"Could not save {host}'s artifact marks: {e!r}", "yellow")
         merge_marks(merged, reply)
     results["local"] = scan_transcripts(DEFAULT_PROJECTS, max(0, (since.get("local") or now) - SCAN_OVERLAP),
                                         check.get("local", []))
@@ -2410,7 +2417,13 @@ def load_artifacts():
     out = {}
     for key in ("items", "shared", "emails"):
         out[key] = data.get(key) if isinstance(data.get(key), dict) else {}
-    return out
+    return valid_items(out)
+
+
+def valid_items(data):
+    data["items"] = {u: i for u, i in data["items"].items() if isinstance(i, dict) and isinstance(i.get("owner"), str)
+                     and isinstance(i.get("updatedAt"), (int, float))}
+    return data
 
 
 def merge_shared(data, shared):
@@ -2459,6 +2472,7 @@ def save_artifacts(update):
     with Locked():
         data = load_artifacts()
         update(data)
+        valid_items(data)
         write_json(ARTIFACTS_FILE, data)
         write_text_atomic(ARTIFACTS_HTML, artifacts_html(data))
     return data
@@ -2531,7 +2545,7 @@ const tabs=[...document.querySelectorAll('.tab')],panels=[...document.querySelec
 function show(n){{tabs.forEach(t=>t.classList.toggle('on',t.dataset.tab==n));
 panels.forEach(p=>p.classList.toggle('on',p.dataset.tab==n));location.hash=n;}}
 tabs.forEach(t=>t.onclick=()=>show(t.dataset.tab));
-if(tabs.length)show(location.hash.slice(1)||tabs[0].dataset.tab);
+if(tabs.length){{const h=location.hash.slice(1);show(tabs.some(t=>t.dataset.tab==h)?h:tabs[0].dataset.tab);}}
 document.querySelectorAll('.copy').forEach(b=>b.onclick=()=>navigator.clipboard.writeText(b.dataset.copy)
 .then(()=>{{b.textContent='copied';setTimeout(()=>b.textContent='copy',1200);}}));
 document.querySelectorAll('.open-all').forEach(b=>b.onclick=()=>JSON.parse(b.dataset.urls)

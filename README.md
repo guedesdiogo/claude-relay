@@ -150,6 +150,27 @@ limit is actually hit"**.
 Non-interactive runs work too: `claude-relay run -p "…"` continues on the next account with
 `--resume` if the run stops on a usage limit.
 
+### 4. Every `claude` on the account Claude Desktop uses
+
+The alias only covers the `claude` you type. A `claude` that something else starts skips it and
+signs in with the machine's own login, often another account: `claude -p` from a Code-tab session's
+Bash tool (Claude Desktop gives its sessions its token, not the commands they run), `env claude …`,
+a script. To put every `claude` started from a shell on the account Claude Desktop uses, add this
+line on the Mac and on each SSH host, to `~/.zshenv` (zsh reads it in every shell, including the
+ones the Bash tool starts) or to `~/.bashrc` (bash):
+
+```bash
+[ -r ~/.config/claude-relay/claude.env ] && . ~/.config/claude-relay/claude.env
+```
+
+`claude-relay desktop` and every `watch` pass point `claude.env` at the account Claude Desktop is
+signed in to, on the Mac and on the hosts you added with `remote add`. The file holds no token: as
+each shell starts, it reads that account's token from the machine's own store (Keychain or
+`tokens/`), so every machine needs the token (`claude-relay accounts add NAME` there). After copying
+the sessions, `desktop` says for the Mac and for each host whether a new shell uses that account,
+and what to fix when it does not. Shells already open keep the token they started with. Turn it off
+with `claude-relay config follow_desktop false`.
+
 ---
 
 ## Claude Desktop: switching accounts
@@ -200,6 +221,14 @@ next switch, so delete it in each account.
 sessions (Claude Code on the web) and artifacts. Unarchiving is per account too: a session you
 unarchive without continuing it is archived again from the other account on the next switch. Send
 it a message to keep it open everywhere.
+
+**Thinking:** Claude's thinking is tied to the organization of the account that wrote it. A session
+you continue in another account cannot use the thinking from before the switch: Claude Code says
+"Claude can't use thinking from another organization", and its next replies reread the session and
+think again, so they are slower and use more tokens. The thinking is not deleted (claude-relay never
+edits transcripts) and counts again when you continue the session in that account. Keeping Claude
+Desktop and every terminal on one account ([claude.env](#4-every-claude-on-the-account-claude-desktop-uses))
+avoids this between them; a switch to another account still brings it.
 
 **Artifacts:** a page a session publishes lives on claude.ai, in the account that published it, and
 is private. The session's card keeps the link in every account, but signed in to another account the
@@ -354,7 +383,7 @@ are interrupted, so let replies finish before switching (`watch` waits for that 
 | `cooldown_minutes` | `30` | How long to skip an account that hit its limit when its reset time is unknown. |
 | `claude_bin` | `claude` | The Claude Code command to start. |
 | `notify` | `true` | macOS notification when an account switch happens. |
-| `follow_desktop` | `true` | `run` uses the account Claude Desktop uses (published by `watch`) and moves with it. |
+| `follow_desktop` | `true` | `run` uses the account Claude Desktop uses (published by `watch`) and moves with it; `desktop` and `watch` point `claude.env` at it. |
 | `resume_prompt` | *(see `config`)* | What `watch`'s resume task sends to each session that stopped on the limit. |
 
 Files live in `~/.config/claude-relay/` (or `$XDG_CONFIG_HOME/claude-relay`, or
@@ -462,8 +491,14 @@ then run again with `--ignore-running` (without `--quit`).
 account the first time you open the Code tab with it.
 
 **The plain `claude` command uses the wrong account** — Claude Desktop and the `claude` command
-have separate logins. Use `claude-relay run`, or `/login` inside `claude`.
-`claude-relay desktop` prints a note when they differ.
+have separate logins. Load `claude.env` in your shells
+([Terminal, step 4](#4-every-claude-on-the-account-claude-desktop-uses)) and use `claude-relay run`.
+`claude-relay desktop` says, for the Mac and each host, whether a new shell uses Claude Desktop's
+account.
+
+**"Claude can't use thinking from another organization"** — The session was continued in another
+account than the one that wrote its thinking. See **Thinking** under
+[Claude Desktop: switching accounts](#claude-desktop-switching-accounts).
 
 **An account is skipped although it has usage left** — `claude-relay accounts list` shows why and
 until when. `claude-relay reset NAME` makes claude-relay try it again, on every machine `watch`

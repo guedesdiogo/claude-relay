@@ -14,6 +14,7 @@ CLI = ROOT / "bin" / "claude-relay"
 SHIM = ROOT / "bin" / "claude-session-restorer"
 CARDS_REL = Path("Library") / "Application Support" / "Claude" / "claude-code-sessions"
 NOT_AN_ANCESTOR = 9999999  # above pid_max on macOS and Linux, so never a real process
+TOKEN_W = "sk-ant-oat01-" + "w" * 95  # 108 characters, like a token from `claude setup-token`
 
 
 class FakeHome:
@@ -25,6 +26,28 @@ class FakeHome:
         self.projects.mkdir(parents=True)
         self.bin = self.root / "fakebin"
         self.bin.mkdir()
+        self.shell = "/bin/sh"  # `$SHELL -c` reads no startup file, so shells do not load claude.env
+
+    def shells_load_claude_env(self, home=None):
+        """Shells like zsh, which reads ~/.zshenv in every shell, and a ~/.zshenv in `home` that loads
+        claude-relay's claude.env, as the README says."""
+        script = self.bin / "fake-zsh"
+        script.write_text('#!/bin/sh\n[ -r "$HOME/.zshenv" ] && . "$HOME/.zshenv"\nexec /bin/sh "$@"\n')
+        script.chmod(script.stat().st_mode | stat.S_IEXEC)
+        self.shell = str(script)
+        (home or self.root).joinpath(".zshenv").write_text(
+            '[ -r "$HOME/.config/claude-relay/claude.env" ] && . "$HOME/.config/claude-relay/claude.env"\n')
+
+    def add_account(self, name, token, desktop_account=None):
+        path = self.root / f"token-{name}"
+        path.write_text(token + "\n")
+        r = self.relay("accounts", "add", name, "--token-file", str(path))
+        assert r.returncode == 0, r.stdout + r.stderr
+        if desktop_account:
+            assert self.relay("accounts", "link", name, desktop_account).returncode == 0
+
+    def claude_env(self, home=None):
+        return (home or self.root) / ".config" / "claude-relay" / "claude.env"
 
     def login(self, account, org):
         (self.root / ".claude.json").write_text(json.dumps(
@@ -96,9 +119,10 @@ class FakeHome:
 
     def env(self, path=None):
         env = dict(os.environ, HOME=str(self.root), NO_COLOR="1", CLAUDE_RELAY_TOKEN_STORE="file",
-                   CLAUDE_RELAY_NO_NOTIFY="1",
+                   CLAUDE_RELAY_NO_NOTIFY="1", SHELL=self.shell,
                    PATH=path or f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}")
-        for k in ("XDG_CONFIG_HOME", "CLAUDE_RELAY_HOME", "CLAUDE_CONFIG_DIR"):
+        for k in ("XDG_CONFIG_HOME", "CLAUDE_RELAY_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
+                  "CLAUDE_RELAY_DESKTOP"):
             env.pop(k, None)
         return env
 
@@ -520,6 +544,69 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual([c["cliSessionId"] for c in self.h.cards_of("acctB", "orgB")], ["S1"])
         self.assertIn("acctB/orgB: 1 card(s)  <- logged in", self.h.run("--list").stdout)
         self.assertIn("is signed in as cli@example.com", r.stdout)
+        # Without claude-relay accounts the terminal is not claude-relay's: no claude.env, no note about it.
+        self.assertFalse(self.h.claude_env().exists())
+        self.assertNotIn("claude.env", r.stdout)
+
+    def test_shells_use_the_desktop_account(self):
+        self.h.login("acctA", "orgA")  # the `claude` login is another account; the shells' token wins
+        self.h.add_account("work", TOKEN_W, "acctB")
+        self.h.desktop_login("acctB")
+        (self.h.cards / "acctB" / "orgB").mkdir(parents=True)
+        self.h.shells_load_claude_env()
+        r = self.h.run("--existing-cards-only")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("`claude` started from a shell on this machine uses work, like Claude Desktop.", r.stdout)
+        self.assertNotIn("is signed in as", r.stdout)
+        env_file = self.h.claude_env()
+        self.assertEqual(stat.S_IMODE(env_file.stat().st_mode), 0o600)
+        self.assertIn("uses work, the account Claude Desktop uses", env_file.read_text())
+        self.assertNotIn(TOKEN_W, env_file.read_text())  # read from the token store as each shell starts
+        shell = subprocess.run([self.h.shell, "-c", 'printf %s "$CLAUDE_CODE_OAUTH_TOKEN"'],
+                               capture_output=True, text=True, env=self.h.env())
+        self.assertEqual(shell.stdout, TOKEN_W)
+        self.assertNotIn(TOKEN_W, r.stdout + r.stderr)
+
+    def test_shells_that_do_not_use_the_desktop_account_are_named(self):
+        self.h.add_account("work", TOKEN_W, "acctB")
+        self.h.desktop_login("acctB")
+        (self.h.cards / "acctB" / "orgB").mkdir(parents=True)
+        r = self.h.run("--existing-cards-only")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("shells on this machine do not load ~/.config/claude-relay/claude.env", r.stdout)
+        self.assertIn("[ -r ~/.config/claude-relay/claude.env ] && . ~/.config/claude-relay/claude.env", r.stdout)
+
+        self.h.shells_load_claude_env()
+        with open(self.h.root / ".zshenv", "a") as f:
+            f.write("export CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-fixed\n")
+        r = self.h.run("--existing-cards-only")
+        self.assertIn("set CLAUDE_CODE_OAUTH_TOKEN again after it", r.stdout)
+
+        self.h.shells_load_claude_env()
+        (self.h.root / ".config" / "claude-relay" / "tokens" / "work").unlink()
+        r = self.h.run("--existing-cards-only")
+        self.assertIn("there is no token for work on this machine", r.stdout)
+        self.assertIn("claude-relay accounts add work", r.stdout)
+
+    def test_desktop_account_not_linked_leaves_shells_on_their_own_login(self):
+        self.h.add_account("work", TOKEN_W, "acctA")
+        self.h.desktop_login("acctB")
+        (self.h.cards / "acctB" / "orgB").mkdir(parents=True)
+        self.h.shells_load_claude_env()
+        r = self.h.run("--existing-cards-only")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("claude-relay accounts link NAME acctB", r.stdout)
+        shell = subprocess.run([self.h.shell, "-c", 'printf %s "${CLAUDE_CODE_OAUTH_TOKEN-unset}"'],
+                               capture_output=True, text=True, env=self.h.env())
+        self.assertEqual(shell.stdout, "unset")  # not work's token, which is another account
+
+    def test_dry_run_leaves_claude_env_alone(self):
+        self.h.add_account("work", TOKEN_W, "acctB")
+        self.h.desktop_login("acctB")
+        (self.h.cards / "acctB" / "orgB").mkdir(parents=True)
+        r = self.h.run("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(self.h.claude_env().exists())
 
     def test_desktop_account_nested_key_and_other_file(self):
         self.h.desktop_login("acctB", filename="claude_desktop_config.json", nested=True)

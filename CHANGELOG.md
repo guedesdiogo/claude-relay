@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.4.0 — 2026-12-05
+
+- Every `claude` started from a shell can now use the account Claude Desktop uses, on the Mac and
+  on the SSH hosts. Until now only `claude-relay run` followed Claude Desktop. A `claude` that skipped
+  the alias kept the machine's own login, often another account. That includes `claude -p` from a
+  Code-tab session's Bash tool, which does not get Claude Desktop's token. A session resumed that
+  way also lost its thinking ("Claude can't use thinking from another organization").
+  - `claude-relay desktop` and every `watch` pass write `~/.config/claude-relay/claude.env` for the
+    account Claude Desktop is signed in to, on the Mac and on each `remote` host. The file holds no
+    token: it reads that account's token from the machine's own store as each shell starts.
+  - Load it from `~/.zshenv` (zsh) or `~/.bashrc` (bash):
+    `[ -r ~/.config/claude-relay/claude.env ] && . ~/.config/claude-relay/claude.env`.
+  - `desktop` now says, for the Mac and for each host, whether a new shell uses Claude Desktop's
+    account. When it does not, it says why: no token for the account there, `claude.env` not
+    loaded, or a later line setting another token. The old note about the `claude` login now
+    appears only when the shells there do not follow Claude Desktop.
+  - Off with `follow_desktop false`. Nothing changes for users with no claude-relay accounts.
+  - `watch` sends this script to the hosts, so they write `claude.env` without an update. The
+    Mac needs 2.4.0.
+- README: why a session continued in another account cannot use its earlier thinking.
+
 ## 2.3.7 — 2026-12-02
 
 - `watch` now moves the sessions after an account switch even while Claude Desktop re-syncs old

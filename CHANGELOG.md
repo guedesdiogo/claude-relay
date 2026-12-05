@@ -11,7 +11,8 @@
   `artifacts shared <link>` or `artifacts shared --all <account>` marks them shared (claude.ai has
   no API to read sharing); `artifacts email <account> <address>` sets the emails the page shows.
 - `watch` sends the list, marks and emails to each `remote` host, which writes the same page; marks
-  made on a host come back to the Mac on the next pass.
+  made on a host come back to the Mac on the next pass, in their own ssh call, so a long list never
+  stops the limit marks. `artifacts shared` on a host needs 2.5.0 there (`remote install`).
 
 ## 2.4.0 — 2026-12-05
 

@@ -354,7 +354,8 @@ with the other accounts on claude.ai by hand. `watch` keeps the list for you:
   link, title, date and state (pending or shared), the other accounts' emails with copy buttons, an
   "open all pending" button and, next to each pending artifact, the command that marks it shared.
 - `watch` sends the list to each `remote` host, which writes the same page; marks made on a host come
-  back to the Mac on the next pass.
+  back to the Mac on the next pass. `artifacts shared` on a host needs 2.5.0 there
+  (`claude-relay remote install <host>`).
 
 ```bash
 claude-relay artifacts                                  # the page's path and the pending artifacts

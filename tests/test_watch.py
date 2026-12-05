@@ -401,6 +401,39 @@ class WatchTests(unittest.TestCase):
         self.assertIn("claude-relay accounts add home", r.stdout)
         self.assertEqual(self.h.relay("remote", "install", "devbox").returncode, 0)  # can run again
 
+    def test_desktop_points_the_hosts_shells_at_the_desktop_account(self):
+        self.h.relay("remote", "add", "devbox")
+        self.h.add_account("great", TOKEN_G, "acctG")
+        self.h.desktop_login("acctG")
+        (self.h.cards / "acctG" / "orgG").mkdir(parents=True)
+        self.h.relay_on_host("accounts", "link", "great", "acctG")  # names and links only, as `remote install`
+        self.h.shells_load_claude_env(self.h.remote)
+        r = self.h.run("--existing-cards-only")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("there is no token for great on devbox", r.stdout)
+        self.assertIn("uses great, the account Claude Desktop uses", self.h.claude_env(self.h.remote).read_text())
+
+        token_file = self.h.root / "token-great"
+        self.assertEqual(self.h.relay_on_host("accounts", "add", "great", "--token-file", str(token_file)).returncode, 0)
+        r = self.h.run("--existing-cards-only")
+        self.assertIn("`claude` started from a shell on devbox uses great, like Claude Desktop.", r.stdout)
+        self.assertIn("shells on this machine do not load", r.stdout)  # this Mac's ~/.zshenv does not load it
+        self.assertNotIn(TOKEN_G, r.stdout + r.stderr + self.ssh_log.read_text())
+
+    def test_each_pass_points_shells_at_the_desktop_account(self):
+        self.h.relay("remote", "add", "devbox")
+        self.h.add_account("work", TOKEN_G, "acctA")
+        self.h.relay("accounts", "link", "home", "acctB")
+        for name, acct in (("work", "acctA"), ("home", "acctB")):
+            self.h.relay_on_host("accounts", "link", name, acct)
+        self.first_pass()
+        for home in (self.h.root, self.h.remote):
+            self.assertIn("uses work, the account Claude Desktop uses", self.h.claude_env(home).read_text())
+        self.h.desktop_login("acctB")
+        self.h.watch()
+        for home in (self.h.root, self.h.remote):
+            self.assertIn("uses home, the account Claude Desktop uses", self.h.claude_env(home).read_text())
+
     def test_unreachable_host_does_not_stop_the_pass(self):
         self.h.relay("remote", "add", "devbox")
         (self.h.bin / "ssh").write_text("#!/bin/sh\necho 'ssh: connect timed out' >&2\nexit 255\n")

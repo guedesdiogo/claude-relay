@@ -32,6 +32,7 @@ import getpass
 import json
 import os
 import plistlib
+import pwd
 import re
 import shlex
 import shutil
@@ -43,7 +44,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "2.3.7"
+__version__ = "2.4.0"
 
 PROG = "claude-relay"
 HOME = Path.home()
@@ -66,6 +67,7 @@ RUNS_DIR = RELAY_HOME / "runs"
 TOKENS_DIR = RELAY_HOME / "tokens"
 RESUME_FILE = RELAY_HOME / "resume.json"
 WATCH_LOG = RELAY_HOME / "watch.log"
+CLAUDE_ENV = RELAY_HOME / "claude.env"  # sourced by the shell startup files: `claude` there follows Claude Desktop
 KEYCHAIN_SERVICE = "claude-relay"
 LAUNCH_LABEL = "io.github.guedesdiogo.claude-relay"
 
@@ -390,6 +392,115 @@ def desktop_choice(cfg, state):
     if acc and account_block(name, state, cfg["threshold"]) is None and token_get(name, acc.get("store", "file")):
         return name
     return None
+
+
+def follows_desktop(cfg):
+    """Whether `claude` started from a shell follows Claude Desktop here: only with claude-relay accounts
+    (without them the terminal is not claude-relay's) and `follow_desktop` on."""
+    return bool(cfg["accounts"]) and cfg.get("follow_desktop", True)
+
+
+def claude_env_text(cfg, name):
+    """claude.env for `name`, the account Claude Desktop uses. The shell startup files source it, so
+    `claude` started from a shell uses that account too: a terminal, and `claude -p` from a Code-tab
+    session's Bash tool, which does not get Claude Desktop's token. It holds no token: it reads `name`'s
+    token from this machine's store as each shell starts, so a token added later counts at once."""
+    acc = find_account(cfg, name)
+    if acc is None:
+        return (f"# Written by {PROG}: Claude Desktop uses {name}, which is not linked to a {PROG} account\n"
+                f"# ({PROG} accounts link NAME {name}), so `claude` started from a shell uses its own login.\n"
+                "export CLAUDE_RELAY_DESKTOP=\nunset CLAUDE_CODE_OAUTH_TOKEN\n")
+    if acc.get("store", "file") == "keychain":
+        read = f"security find-generic-password -s {shlex.quote(KEYCHAIN_SERVICE)} -a {shlex.quote(name)} -w"
+    else:
+        read = f"cat {shlex.quote(str(TOKENS_DIR / name))}"
+    return (f"# Written by {PROG}: `claude` started from a shell uses {name}, the account Claude Desktop uses.\n"
+            f"export CLAUDE_RELAY_DESKTOP={shlex.quote(name)}\n"
+            f'_claude_relay_token="$({read} 2>/dev/null)"\n'
+            'if [ -n "$_claude_relay_token" ]; then export CLAUDE_CODE_OAUTH_TOKEN="$_claude_relay_token"; '
+            "else unset CLAUDE_CODE_OAUTH_TOKEN; fi\n"
+            "unset _claude_relay_token\n")
+
+
+def write_claude_env(cfg, name):
+    """Point claude.env at `name`, the account Claude Desktop uses (see claude_env_text). With
+    `follow_desktop` off it is removed, so shells go back to their own login. A failed write is said on
+    stderr and does not stop the caller (a `watch` pass, or `_sync` on a host)."""
+    try:
+        if not follows_desktop(cfg):
+            if cfg["accounts"] and CLAUDE_ENV.exists():
+                CLAUDE_ENV.unlink()
+            return
+        if not (isinstance(name, str) and NAME_RE.match(name)):
+            return
+        text = claude_env_text(cfg, name)
+        try:
+            if CLAUDE_ENV.read_text(encoding="utf-8") == text:
+                return
+        except OSError:
+            pass
+        CLAUDE_ENV.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CLAUDE_ENV.with_name(f".{CLAUDE_ENV.name}.{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CLAUDE_ENV)  # a shell starting now reads the old file or the new one, never half of one
+    except OSError as e:
+        say(f"Could not write {CLAUDE_ENV}: {e.strerror or e}", "yellow", err=True)
+
+
+def terminal_status(cfg, name):
+    """Whether `claude` started from a new shell here uses `name`: "ok"; "no-token" when this machine has
+    no token for `name`; "not-loaded" when the shell does not load claude.env; "overridden" when it does
+    but sets another token after it; None when the terminal here is not claude-relay's (no token at all,
+    and claude.env not loaded). It runs the login shell the way ssh and Claude Code's Bash tool do
+    (`$SHELL -c`; bash with -i, since only an interactive bash reads ~/.bashrc), without this process's
+    token, and compares the tokens without printing them."""
+    if not follows_desktop(cfg):
+        return None
+    shell = os.environ.get("SHELL") or pwd.getpwuid(os.getuid()).pw_shell or "/bin/sh"
+    flag = "-ic" if os.path.basename(shell) == "bash" else "-c"
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_RELAY_DESKTOP")}
+    try:
+        r = subprocess.run([shell, flag, 'printf "\\n%s\\n%s" "$CLAUDE_RELAY_DESKTOP" "$CLAUDE_CODE_OAUTH_TOKEN"'],
+                           capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=30)
+        loaded, exported = r.stdout.split("\n")[-2:]  # after anything the startup files print
+    except Exception:
+        loaded = exported = ""
+    acc = find_account(cfg, name)
+    token = token_get(name, acc.get("store", "file")) if acc else None
+    if not token:
+        any_token = any(token_get(a["name"], a.get("store", "file")) for a in cfg["accounts"])
+        return "no-token" if loaded == name or any_token else None
+    if loaded != name:
+        return "not-loaded"
+    return "ok" if exported == token else "overridden"
+
+
+def home_path(path):
+    """`path` as ~/… when it is in the home folder: the same line then works on every machine."""
+    try:
+        return "~/" + str(Path(path).relative_to(HOME))
+    except ValueError:
+        return str(path)
+
+
+def say_terminal(where, name, status, env_path=None):
+    """Say whether `claude` started from a shell `where` ("on this machine", "on HOST") uses `name`."""
+    env_path = env_path or home_path(CLAUDE_ENV)
+    if status == "ok":
+        say(f"`claude` started from a shell {where} uses {name}, like Claude Desktop.", "green")
+    elif status == "no-token":
+        say(f"Note: there is no token for {name} {where}, so `claude` started from a shell there does not use "
+            f"it. Add it there: {PROG} accounts add {name}", "yellow")
+    elif status == "not-loaded":
+        say(f"Note: shells {where} do not load {env_path}, so `claude` started from them does not follow "
+            f"Claude Desktop. Add this line to ~/.zshenv (zsh) or ~/.bashrc (bash) there: "
+            f"[ -r {env_path} ] && . {env_path}", "yellow")
+    elif status == "overridden":
+        say(f"Note: shells {where} load {env_path} but set CLAUDE_CODE_OAUTH_TOKEN again after it, so `claude` "
+            f"started from them does not use {name}. Remove that later line from the shell startup files.",
+            "yellow")
 
 
 def fmt_time(epoch):
@@ -1563,24 +1674,28 @@ def copy_scheduled_tasks(cards_root, dest, dry_run):
 
 def restart_remote_helpers(hosts, dry_run):
     """Claude Desktop starts a helper server on each SSH host with the credentials of the account that
-    started it. Stopping it makes Claude Desktop start a fresh one with the current account."""
+    started it. Stopping it makes Claude Desktop start a fresh one with the current account. Returns
+    the hosts reached."""
+    reached = []
     if not hosts:
-        return
+        return reached
     remote_cmd = 'pkill -u "$(id -un)" -f "$HOME/.claude/remote/(srv|ccd-cli)/" ; true'
     for host in hosts:
         if dry_run:
             say(f"Would restart Claude Desktop's helpers on {host}.", "yellow")
             continue
         try:
-            r = subprocess.run(ssh_command(host) + [remote_cmd],
+            r = subprocess.run(ssh_command(host) + [remote_cmd], stdin=subprocess.DEVNULL,
                                capture_output=True, text=True, timeout=30)
             if r.returncode == 0:
                 say(f"Restarted Claude Desktop's helpers on {host}.", "green")
+                reached.append(host)
             else:
                 say(f"Could not reach {host} ({(r.stderr or '').strip() or 'ssh failed'}). "
                     f"On that host run: pkill -u \"$USER\" -f \"$HOME/.claude/remote/(srv|ccd-cli)/\"", "yellow")
         except Exception as e:
             say(f"Could not reach {host}: {e}", "yellow")
+    return reached
 
 
 def cmd_desktop(args):
@@ -1754,16 +1869,30 @@ def cmd_desktop(args):
 
     hosts = [] if args.no_remotes else (args.remote or load_config().get("remotes") or [])
     if not args.dest_root:
-        restart_remote_helpers(hosts, args.dry_run)
+        hosts = restart_remote_helpers(hosts, args.dry_run)  # the claude.env sync below skips the ones not reached
 
     if acct:
+        cfg = load_config()
+        name, local = desktop_key(cfg, acct), None
+        if follows_desktop(cfg) and not args.dry_run:
+            write_claude_env(cfg, name)
+            linked = find_account(cfg, name) is not None
+            if linked:
+                local = terminal_status(cfg, name)
+                say_terminal("on this machine", name, local)
+            else:
+                say(f"Note: Claude Desktop's account {acct} is not linked to a {PROG} account, so `claude` "
+                    f"started from a shell uses its own login. Link it: {PROG} accounts link NAME {acct}", "yellow")
+            for host in hosts:  # each host points its own claude.env at the account, from its own token store
+                reply, _ = remote_sync(host, {"desktop": name, "terminal": linked})
+                if linked and isinstance(reply, dict):
+                    say_terminal(f"on {host}", name, reply.get("terminal"), reply.get("claude_env"))
         cli = read_cli_account()
-        if cli and cli[0] != acct:
+        if local != "ok" and cli and cli[0] != acct:
             who = cli[2] or cli[0]
             say(f"Note: the `claude` command in your terminal is signed in as {who}, not the account Claude "
                 f"Desktop uses. Use `{PROG} run` (or /login in claude) for terminal sessions.", "yellow")
-        cfg = load_config()
-        history = [h for h in (load_state().get("watch") or {}).get("history") or []
+        history =[h for h in (load_state().get("watch") or {}).get("history") or []
                    if isinstance(h, list) and len(h) == 2]
         foreign = foreign_artifacts(cards.items(), acct, history)
         if foreign:
@@ -1890,7 +2019,11 @@ def internal_sync(payload):
         if p.get("desktop"):
             st["desktop"], st["desktop_at"] = p["desktop"], time.time()
     st = update_state(upd)
+    if p.get("desktop"):
+        write_claude_env(cfg, p["desktop"])  # `claude` started from a shell here follows Claude Desktop too
     out = scan_transcripts(DEFAULT_PROJECTS, float(p["since"]), p.get("check") or []) if "since" in p else {}
+    if p.get("terminal"):
+        out["terminal"], out["claude_env"] = terminal_status(cfg, p["desktop"]), home_path(CLAUDE_ENV)
     out["exhausted"], out["cleared"] = st["exhausted"], st["cleared"]
     sys.stdout.write(json.dumps(out) + "\n")
     return 0
@@ -2233,6 +2366,8 @@ def watch_pass(cfg):
                     wsay(f"Could not move the sessions; trying again in {RESTORE_RETRY // 60} min.", "yellow")
 
     w.update(history=history, since=since, pending=pending, seen=seen[-500:])
+    if account:  # `claude` started from a shell here follows it; each host writes its own in `_sync`
+        write_claude_env(cfg, desktop_key(cfg, account))
 
     def upd(s):
         merge_marks(s, merged)  # against the state as it is now: a `reset` during this pass still wins

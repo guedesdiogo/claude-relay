@@ -39,8 +39,9 @@ class Env:
         env = dict(os.environ, HOME=str(self.root), NO_COLOR="1", CLAUDE_RELAY_TOKEN_STORE="file",
                    CLAUDE_RELAY_NO_NOTIFY="1", CLAUDE_RELAY_CLAUDE_BIN=str(FAKE), FAKE_LOG=str(self.log),
                    FAKE_WAIT="20")
+        # A shell that loads claude.env exports these two; the tests start from no token.
         for k in ("XDG_CONFIG_HOME", "CLAUDE_RELAY_HOME", "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY",
-                  "ANTHROPIC_AUTH_TOKEN"):
+                  "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_RELAY_DESKTOP"):
             env.pop(k, None)
         env.update(extra)
         return env

@@ -43,7 +43,7 @@ class ArtifactsTests(unittest.TestCase):
         self.assertIn("claude-relay artifacts shared https://claude.ai/artifact/one", page)
         self.assertNotIn("artifact/old", page)  # before watch's history: owner unknown
         # The session is deleted, and the artifact leaves the index.
-        (self.h.cards / "acctA" / "orgA" / "deleted_local_S2").write_text("")
+        (self.h.cards / "acctA" / "orgA" / "deleted_S2").write_text("")
         self.watch()
         self.assertEqual(list(self.files()[0]["items"]), ["https://claude.ai/artifact/one"])
 
@@ -80,6 +80,40 @@ class ArtifactsTests(unittest.TestCase):
         strip = lambda page: [l for l in page.splitlines() if not l.startswith("<p>Updated")]
         self.assertEqual(strip(self.files()[1]), strip(self.files(remote=True)[1]))
         self.assertIn('<td class="shared">', self.files()[1])
+
+    def test_marks_and_owners_outlive_the_scan(self):
+        self.h.add_card("acctA", "orgA", "S1", publishedArtifacts=[art("one", self.t), art("two", self.t)])
+        self.watch()
+        self.h.relay("artifacts", "shared", "https://claude.ai/artifact/one")
+        # Gone from its card: it leaves the list, and its mark stays for when it comes back.
+        self.h.add_card("acctA", "orgA", "S1", publishedArtifacts=[art("two", self.t)])
+        self.watch()
+        data = self.files()[0]
+        self.assertEqual(list(data["items"]), ["https://claude.ai/artifact/two"])
+        self.assertIn("https://claude.ai/artifact/one", data["shared"])
+        # watch's history no longer reaches back to the artifact: it keeps its owner.
+        st = self.h.state()
+        st["watch"]["history"] = [[time.time() + 3600, "acctA"]]
+        self.h.write_state(st)
+        self.watch()
+        self.assertEqual(self.files()[0]["items"]["https://claude.ai/artifact/two"]["owner"], "genesis")
+
+    def test_a_failed_index_sync_does_not_stop_the_marks(self):
+        self.h.relay("remote", "add", "devbox")
+        real = self.h.bin / "ssh"
+        backup = self.h.bin / "ssh-real"
+        real.rename(backup)
+        real.write_text('#!/bin/sh\ncase "$*" in *artifacts*) echo "Argument list too long" >&2; exit 1 ;; esac\n'
+                        f'exec "{backup}" "$@"\n')
+        real.chmod(0o755)
+        self.h.add_card("acctA", "orgA", "S1", publishedArtifacts=[art("one", self.t)])
+        self.h.write_state(dict(self.h.state(), exhausted={"genesis": {"until": time.time() + 900,
+                                                                       "reason": "hit its usage limit",
+                                                                       "since": time.time()}}))
+        r = self.h.watch()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Could not send the artifacts index to devbox", r.stdout)
+        self.assertIn("genesis", self.h.state(remote=True)["exhausted"])
 
 
 if __name__ == "__main__":

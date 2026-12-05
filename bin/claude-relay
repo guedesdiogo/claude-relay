@@ -2245,7 +2245,7 @@ def watch_pass(cfg):
     for p in pending:
         check.setdefault(p["host"], []).append(p["cli"])
 
-    arts = save_artifacts(lambda d: d.update(items=scan_artifacts(cfg, DEFAULT_CARDS, history)))
+    arts = save_artifacts(lambda d: d.update(items=scan_artifacts(cfg, DEFAULT_CARDS, history, d["items"])))
 
     # SSH hosts first: Claude Desktop may keep a local copy of a remote session's transcript.
     merged = {"exhausted": dict(st["exhausted"]), "cleared": dict(st["cleared"])}
@@ -2258,7 +2258,6 @@ def watch_pass(cfg):
             payload["active"] = active
         if account:
             payload["desktop"] = desktop_key(cfg, account)  # `run` on the host follows it
-        payload["artifacts"] = arts  # the host writes the same index; its shared marks come back
         reply, err = remote_sync(host, payload)
         if reply is None:
             wsay(f"Could not reach {host} ({err}).", "yellow")
@@ -2266,8 +2265,12 @@ def watch_pass(cfg):
             continue
         results[host] = reply
         since[host] = now
-        if reply.get("artifacts_shared"):
-            save_artifacts(lambda d: merge_shared(d, reply["artifacts_shared"]))
+        # Its own call, so a list too long for one ssh argument never stops the marks above.
+        areply, aerr = remote_sync(host, {"artifacts": arts})
+        if areply is None:
+            wsay(f"Could not send the artifacts index to {host} ({aerr}).", "yellow")
+        elif areply.get("artifacts_shared"):
+            save_artifacts(lambda d: merge_shared(d, areply["artifacts_shared"]))
         merge_marks(merged, reply)
     results["local"] = scan_transcripts(DEFAULT_PROJECTS, max(0, (since.get("local") or now) - SCAN_OVERLAP),
                                         check.get("local", []))
@@ -2417,11 +2420,13 @@ def merge_shared(data, shared):
             data["shared"][url] = at
 
 
-def scan_artifacts(cfg, cards_root, history):
+def scan_artifacts(cfg, cards_root, history, known=None):
     """{url: {owner, title, session, updatedAt}} for every artifact in a Code-tab card that is not
     deleted. Like foreign_artifacts, an artifact belongs to the account Claude Desktop was signed in to
     at its updatedAt; one from before `watch`'s history has no known owner and is left out. The same
-    session's card in several accounts lists the same artifacts: the newest entry wins."""
+    session's card in several accounts lists the same artifacts: the newest entry wins. An artifact
+    already in `known` (the previous pass's items) keeps its owner, since watch's history is short."""
+    known = known or {}
     items = {}
     deleted = {}
     for path in iter_cards(cards_root):
@@ -2438,22 +2443,22 @@ def scan_artifacts(cfg, cards_root, history):
             if not (isinstance(entry, dict) and isinstance(entry.get("updatedAt"), (int, float))
                     and isinstance(entry.get("url"), str) and entry["url"].startswith("https://")):
                 continue
-            owner = desktop_account_at(history, entry["updatedAt"] / 1000)
+            prev = known.get(entry["url"])
+            owner = prev["owner"] if isinstance(prev, dict) and prev.get("owner") else \
+                desktop_key(cfg, desktop_account_at(history, entry["updatedAt"] / 1000) or "")
             if not owner or entry["updatedAt"] <= (items.get(entry["url"]) or {}).get("updatedAt", -1):
                 continue
-            items[entry["url"]] = {"owner": desktop_key(cfg, owner), "title": entry.get("title") or "untitled",
+            items[entry["url"]] = {"owner": owner, "title": entry.get("title") or "untitled",
                                    "session": card.get("title") or card.get("cliSessionId") or "",
                                    "updatedAt": entry["updatedAt"]}
     return items
 
 
 def save_artifacts(update):
-    """Apply `update` to artifacts.json under the lock, drop marks of artifacts no longer listed, and
-    write artifacts.json and artifacts.html. Returns the data written."""
+    """Apply `update` to artifacts.json under the lock, and write artifacts.json and artifacts.html. Returns the data written."""
     with Locked():
         data = load_artifacts()
         update(data)
-        data["shared"] = {u: t for u, t in data["shared"].items() if u in data["items"]}
         write_json(ARTIFACTS_FILE, data)
         write_text_atomic(ARTIFACTS_HTML, artifacts_html(data))
     return data
@@ -2485,7 +2490,7 @@ def artifacts_html(data):
                     f'<span class="count">{len(pending)}/{len(mine)}</span></button>')
         rows = []
         for url, i in mine:
-            date = datetime.fromtimestamp(i["updatedAt"] / 1000).strftime("%Y-%m-%d %H:%M")
+            date = datetime.fromtimestamp(i["updatedAt"] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             if url in shared:
                 state = '<td class="shared">shared</td><td></td>'
             else:
@@ -2517,8 +2522,9 @@ border-bottom:1px solid #eee;vertical-align:top}}.session{{color:#888;font-size:
 .pending{{color:#b35900;font-weight:600}}.shared{{color:#2a7a2a}}code{{font-size:12px}}
 </style></head><body>
 <h1>Artifacts by owning account</h1>
-<p>Updated {datetime.now():%Y-%m-%d %H:%M} by {esc(PROG)} {__version__}. Share each pending artifact with the
-other accounts on claude.ai, then mark it with the command next to it.</p>
+<p>Updated {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC by {esc(PROG)} {__version__}. Share each pending artifact with the
+other accounts on claude.ai, then mark it with the command next to it. "Open all pending" opens one tab per artifact: allow pop-ups
+for this page if only one opens.</p>
 {body}
 <script>
 const tabs=[...document.querySelectorAll('.tab')],panels=[...document.querySelectorAll('.panel')];

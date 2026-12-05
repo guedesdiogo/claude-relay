@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.5.0 — 2026-12-05
+
+- Artifacts index. Each `watch` pass lists the artifacts published from Code-tab sessions by the
+  account that owns them, in `~/.config/claude-relay/artifacts.json` and
+  `~/.config/claude-relay/artifacts.html`: one tab per account, pending or shared, the other
+  accounts' emails with copy buttons and an "open all pending" button. New artifacts are added;
+  ones gone from their session, or whose session was deleted, are removed.
+- New `claude-relay artifacts`: prints the page's path and the pending artifacts.
+  `artifacts shared <link>` or `artifacts shared --all <account>` marks them shared (claude.ai has
+  no API to read sharing); `artifacts email <account> <address>` sets the emails the page shows.
+- `watch` sends the list, marks and emails to each `remote` host, which writes the same page; marks
+  made on a host come back to the Mac on the next pass, in their own ssh call, so a long list never
+  stops the limit marks. `artifacts shared` on a host needs 2.5.0 there (`remote install`).
+
 ## 2.4.0 — 2026-12-05
 
 - Every `claude` started from a shell can now use the account Claude Desktop uses, on the Mac and

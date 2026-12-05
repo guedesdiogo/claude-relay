@@ -66,3 +66,15 @@ jobs:
           npm install -g ./guedesdiogo-claude-relay-*.tgz
           claude-relay --version
           claude-session-restorer --help
+
+  ci-passed:
+    name: CI passed
+    if: always()
+    needs: [test, versions, npm-package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: All jobs passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$NEEDS"

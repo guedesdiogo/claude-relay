@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.6.0 — 2026-12-07
+
+- Shells that are already open now follow Claude Desktop too. Until now only new shells loaded
+  `claude.env`, so a terminal opened before a switch kept its old token for `command claude`,
+  `claude -p` and scripts.
+  - In an interactive zsh or bash, `claude.env` adds a check that runs before each prompt. The check
+    reads the file's first line and loads the file again when that line changes. It starts no
+    process and keeps `$?`. Loading the file twice adds it once, and non-interactive shells skip it.
+  - The first line now also says whether this machine has the account's token. So a switch, an
+    `accounts link`, and an `accounts add` all reach open shells, at most one `watch` pass later.
+  - Shells opened before 2.6.0 never got the check: open them once more.
+
 ## 2.5.0 — 2026-12-05
 
 - Artifacts index. Each `watch` pass lists the artifacts published from Code-tab sessions by the

@@ -434,6 +434,25 @@ class WatchTests(unittest.TestCase):
         for home in (self.h.root, self.h.remote):
             self.assertIn("uses home, the account Claude Desktop uses", self.h.claude_env(home).read_text())
 
+    def test_active_account_follows_a_desktop_account_linked_after_the_switch(self):
+        self.h.relay("remote", "add", "devbox")
+        self.h.add_account("work", TOKEN_G, "acctA")
+        self.h.relay_on_host("accounts", "link", "work", "acctA")
+        self.first_pass()
+        self.assertEqual(self.h.state()["active"], "work")
+        self.h.desktop_login("acctB")  # an account claude-relay does not know yet
+        (self.h.cards / "acctB" / "orgB").mkdir(parents=True)
+        self.h.watch()
+        self.assertEqual(self.h.state()["active"], "work")
+        self.h.relay("accounts", "link", "home", "acctB")  # linked after the switch
+        self.h.relay_on_host("accounts", "link", "home", "acctB")
+        self.h.watch()
+        self.assertEqual(self.h.state()["active"], "home")
+        self.assertEqual(self.h.state(remote=True)["active"], "home")
+        self.h.relay("use", "work")  # chosen by hand: later passes on the same account leave it
+        self.h.watch()
+        self.assertEqual(self.h.state()["active"], "work")
+
     def test_unreachable_host_does_not_stop_the_pass(self):
         self.h.relay("remote", "add", "devbox")
         (self.h.bin / "ssh").write_text("#!/bin/sh\necho 'ssh: connect timed out' >&2\nexit 255\n")

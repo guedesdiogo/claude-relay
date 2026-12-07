@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.6.1 — 2026-12-07
+## 2.6.2 — 2026-12-07
 
 - A cleaner `artifacts.html`: account tabs with pending counts, the other accounts' emails as copy
   chips, Pending/All/Shared filters and a search box, status pills, a copy button for each command,
@@ -9,6 +9,13 @@
 - `service install` no longer fails with "Bootstrap failed: 5: Input/output error" when `watch` was
   already installed: `launchctl bootout` returns before launchd removes the old agent, so the
   bootstrap is now tried again for up to 10 seconds.
+
+## 2.6.1 — 2026-12-07
+
+- The first choice (`*` in `accounts list`) now also follows Claude Desktop when you link its
+  account after the switch. Until now `watch` moved it only on the pass that saw the switch. When
+  the account was not linked yet, `*` stayed on the old account on the Mac and on every host.
+  `claude-relay use NAME` still picks another first choice until the next switch.
 
 ## 2.6.0 — 2026-12-07
 

@@ -47,7 +47,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "2.6.1"
+__version__ = "2.6.2"
 
 PROG = "claude-relay"
 HOME = Path.home()
@@ -2285,7 +2285,11 @@ def watch_pass(cfg):
     switched = bool(account) and (not history or history[-1][1] != account)
     if switched:
         history = (history + [[now, account]])[-20:]
-    active = desktop_key(cfg, account) if switched else None
+    # The account `run` starts from follows Claude Desktop's: on a switch, and when the account it is
+    # on gets linked after the switch (its key goes from the account id to the name). Otherwise it
+    # stays as it is, so `use` still picks another one until the next switch.
+    key = desktop_key(cfg, account) if account else None
+    active = key if key and (switched or key != st.get("desktop")) else None
     since = dict(w.get("since") or {})
     pending = [p for p in w.get("pending") or [] if isinstance(p, dict) and p.get("cli")]
     check = {}

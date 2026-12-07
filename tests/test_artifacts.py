@@ -51,6 +51,9 @@ class ArtifactsTests(unittest.TestCase):
         self.h.add_card("acctA", "orgA", "S1", publishedArtifacts=[art("one", self.t), art("two", self.t)])
         self.watch()
         self.assertEqual(self.h.relay("artifacts", "email", "great", "great@example.com").returncode, 0)
+        r = self.h.relay("artifacts", "email", "great", "EMAIL")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("is not an email address", r.stderr)
         r = self.h.relay("artifacts", "shared", "https://claude.ai/artifact/one")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = self.h.relay("artifacts").stdout
@@ -59,7 +62,7 @@ class ArtifactsTests(unittest.TestCase):
         self.assertNotIn("artifact/one", out)
         page = self.files()[1]
         self.assertIn("great@example.com", page)
-        self.assertIn("open all pending (1)", page)
+        self.assertIn("Open 1 pending", page)
         self.assertEqual(self.h.relay("artifacts", "shared", "--all", "genesis").returncode, 0)
         self.assertIn("No artifact is pending.", self.h.relay("artifacts").stdout)
         self.assertNotEqual(self.h.relay("artifacts", "shared", "https://claude.ai/artifact/nope").returncode, 0)
@@ -79,7 +82,7 @@ class ArtifactsTests(unittest.TestCase):
         self.watch()
         strip = lambda page: [l for l in page.splitlines() if not l.startswith("<p>Updated")]
         self.assertEqual(strip(self.files()[1]), strip(self.files(remote=True)[1]))
-        self.assertIn('<td class="shared">', self.files()[1])
+        self.assertIn('<span class="pill ok">shared</span>', self.files()[1])
 
     def test_marks_and_owners_outlive_the_scan(self):
         self.h.add_card("acctA", "orgA", "S1", publishedArtifacts=[art("one", self.t), art("two", self.t)])

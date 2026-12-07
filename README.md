@@ -35,6 +35,7 @@ account, so you can go from account A to B and back as often as you like.
 - [Claude Desktop: switching accounts](#claude-desktop-switching-accounts)
 - [Automatic switching: watch](#automatic-switching-watch)
 - [SSH servers](#ssh-servers)
+- [Artifacts index](#artifacts-index)
 - [Commands](#commands)
 - [Settings](#settings)
 - [How it works](#how-it-works)
@@ -340,6 +341,31 @@ are interrupted, so let replies finish before switching (`watch` waits for that 
 
 ---
 
+## Artifacts index
+
+claude.ai keeps an artifact in the account that published it, and has no API to share it or to tell
+whether it is shared. After Claude Desktop moves to another account, share the old account's artifacts
+with the other accounts on claude.ai by hand. `watch` keeps the list for you:
+
+- Each pass reads the artifacts published from Code-tab sessions (archived ones too; deleted sessions
+  are left out) and gives each one the account Claude Desktop was signed in to when it was last
+  updated. Artifacts from before `watch` started have no known owner and are not listed.
+- It writes `~/.config/claude-relay/artifacts.html`: one tab per owning account with each artifact's
+  link, title, date and state (pending or shared), the other accounts' emails with copy buttons, an
+  "open all pending" button and, next to each pending artifact, the command that marks it shared.
+- `watch` sends the list to each `remote` host, which writes the same page; marks made on a host come
+  back to the Mac on the next pass. `artifacts shared` on a host needs 2.5.0 there
+  (`claude-relay remote install <host>`).
+
+```bash
+claude-relay artifacts                                  # the page's path and the pending artifacts
+claude-relay artifacts email great you@example.com      # the email shown for an account (set it on the Mac)
+claude-relay artifacts shared https://claude.ai/...     # mark one artifact shared
+claude-relay artifacts shared --all genesis             # mark every artifact of an account shared
+```
+
+---
+
 ## Commands
 
 | Command | What it does |
@@ -356,6 +382,7 @@ are interrupted, so let replies finish before switching (`watch` waits for that 
 | `claude-relay remote install HOST` | Copy claude-relay to `~/.local/bin` on the host, with the account names and Desktop links (not the tokens). |
 | `claude-relay desktop [options]` | Move Code-tab sessions to the account Claude Desktop is signed into. |
 | `claude-relay watch [--once] [--interval S]` | Follow usage limits and Claude Desktop account switches (see above). |
+| `claude-relay artifacts [shared LINK \| shared --all NAME \| email NAME ADDRESS]` | Artifacts by owning account and whether they are shared (see [Artifacts index](#artifacts-index)). |
 | `claude-relay service install/uninstall/status` | Run `watch` as a launchd agent (macOS). Log: `~/.config/claude-relay/watch.log`. |
 
 `claude-relay desktop` options:

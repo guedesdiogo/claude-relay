@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.5.2 — 2026-12-06
+
+- A cleaner `artifacts.html`: account tabs with pending counts, the other accounts' emails as copy
+  chips, Pending/All/Shared filters and a search box, status pills, a copy button for each command,
+  light and dark themes. It opens on the first account with pending artifacts.
+
 ## 2.5.1 — 2026-12-06
 
 - `service install` no longer fails with "Bootstrap failed: 5: Input/output error" when `watch` was

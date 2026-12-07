@@ -47,7 +47,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "2.5.1"
+__version__ = "2.5.2"
 
 PROG = "claude-relay"
 HOME = Path.home()
@@ -2494,62 +2494,142 @@ def artifacts_html(data):
     esc = html.escape
     items, shared, emails = data["items"], data["shared"], data["emails"]
     owners = sorted({i["owner"] for i in items.values()} | set(emails))
+    total_pending = sum(1 for u in items if u not in shared)
     tabs, panels = [], []
     for n, owner in enumerate(owners):
-        mine = sorted(((u, i) for u, i in items.items() if i["owner"] == owner),
-                      key=lambda x: -x[1]["updatedAt"])
+        mine = sorted(((u, i) for u, i in items.items() if i["owner"] == owner), key=lambda x: -x[1]["updatedAt"])
         pending = [u for u, _ in mine if u not in shared]
         others = [(a, emails[a]) for a in sorted(emails) if a != owner and emails[a]]
-        tabs.append(f'<button class="tab" data-tab="{n}">{esc(owner)} '
-                    f'<span class="count">{len(pending)}/{len(mine)}</span></button>')
+        badge = f'<span class="badge{" warn" if pending else ""}">{len(pending)}</span>'
+        tabs.append(f'<button class="tab" role="tab" data-tab="{n}">{esc(owner)}{badge}</button>')
         rows = []
         for url, i in mine:
             date = datetime.fromtimestamp(i["updatedAt"] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-            if url in shared:
-                state = '<td class="shared">shared</td><td></td>'
-            else:
-                cmd = shared_command(url)
-                state = (f'<td class="pending">pending</td><td><code>{esc(cmd)}</code> '
-                         f'<button class="copy" data-copy="{esc(cmd)}">copy</button></td>')
-            rows.append(f'<tr><td><a href="{esc(url)}" target="_blank" rel="noopener">{esc(i["title"])}</a>'
-                        f'<div class="session">{esc(i["session"])}</div></td><td>{date}</td>{state}</tr>')
-        mails = "".join(f'<li>{esc(a)}: <code>{esc(e)}</code> <button class="copy" data-copy="{esc(e)}">copy'
-                        f'</button></li>' for a, e in others) or \
-            f"<li>No emails yet. Add one with <code>{PROG} artifacts email &lt;account&gt; &lt;address&gt;</code>.</li>"
-        open_all = (f'<button class="open-all" data-urls="{esc(json.dumps(pending))}">open all pending '
-                    f'({len(pending)})</button> <code>{esc(PROG)} artifacts shared --all {esc(owner)}</code>'
-                    if pending else "<p>Nothing pending.</p>")
-        panels.append(f'<section class="panel" data-tab="{n}"><h2>Share with</h2><ul>{mails}</ul>{open_all}'
-                      f'<table><tr><th>Artifact</th><th>Updated</th><th>State</th><th></th></tr>{"".join(rows)}'
-                      f'</table></section>')
-    body = "".join(tabs) + "".join(panels) if owners else "<p>No artifacts yet.</p>"
+            is_shared = url in shared
+            cmd = shared_command(url)
+            action = ('<span class="done">✓ shared</span>' if is_shared else
+                      f'<div class="cmd"><code>{esc(cmd)}</code>'
+                      f'<button class="copy icon" data-copy="{esc(cmd)}" title="Copy command">⧉</button></div>')
+            search = esc(f'{i["title"]} {i["session"]} {url}'.lower())
+            rows.append(
+                f'<li class="item{" is-shared" if is_shared else ""}" data-state="{"shared" if is_shared else "pending"}" '
+                f'data-search="{search}"><div class="main"><a href="{esc(url)}" target="_blank" rel="noopener">'
+                f'{esc(i["title"])}</a><div class="meta">{esc(i["session"])} · {date}</div></div>'
+                f'<span class="pill {"ok" if is_shared else "warn"}">{"shared" if is_shared else "pending"}</span>'
+                f'{action}</li>')
+        chips = "".join(f'<button class="chip copy" data-copy="{esc(e)}" title="Copy {esc(e)}"><b>{esc(a)}</b>'
+                        f'<span>{esc(e)}</span><i>⧉</i></button>' for a, e in others) or \
+            (f'<p class="hint">No emails yet. Add them with <code>{PROG} artifacts email &lt;account&gt; '
+             '&lt;address&gt;</code>.</p>')
+        bulk = (f'<button class="primary open-all" data-urls="{esc(json.dumps(pending))}">Open {len(pending)} '
+                f'pending</button><div class="cmd"><code>{esc(PROG)} artifacts shared --all {esc(owner)}</code>'
+                f'<button class="copy icon" data-copy="{esc(PROG)} artifacts shared --all {esc(owner)}" '
+                f'title="Copy command">⧉</button></div>' if pending else
+                '<p class="hint">Everything from this account is shared.</p>')
+        empty = '<li class="empty">No artifacts from this account yet.</li>'
+        panels.append(
+            f'<section class="panel" role="tabpanel" data-tab="{n}">'
+            f'<div class="card"><h2>Share with</h2><div class="chips">{chips}</div><div class="bulk">{bulk}</div></div>'
+            f'<div class="toolbar"><div class="seg"><button data-filter="pending" class="on">Pending '
+            f'<span>{len(pending)}</span></button><button data-filter="all">All <span>{len(mine)}</span></button>'
+            f'<button data-filter="shared">Shared <span>{len(mine) - len(pending)}</span></button></div>'
+            f'<input type="search" placeholder="Filter by title, session or link" aria-label="Filter"></div>'
+            f'<ul class="list">{"".join(rows) or empty}</ul></section>')
+    body = (f'<nav class="tabs" role="tablist">{"".join(tabs)}</nav>{"".join(panels)}' if owners else
+            '<div class="card"><p class="hint">No artifacts yet. <code>watch</code> lists the artifacts published '
+            'from Code-tab sessions once it knows which account was signed in.</p></div>')
     return f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>claude-relay · artifacts</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Artifacts · {esc(PROG)}</title>
 <style>
-body{{font:14px -apple-system,system-ui,sans-serif;margin:2em;color:#222}}
-.tab{{font:inherit;padding:.4em .9em;border:1px solid #ccc;background:#f6f6f6;cursor:pointer}}
-.tab.on{{background:#fff;border-bottom-color:#fff;font-weight:600}}
-.count{{color:#888;font-weight:normal}}
-.panel{{display:none;border:1px solid #ccc;padding:1em;margin-top:-1px}}.panel.on{{display:block}}
-table{{border-collapse:collapse;width:100%;margin-top:1em}}td,th{{text-align:left;padding:.35em .6em;
-border-bottom:1px solid #eee;vertical-align:top}}.session{{color:#888;font-size:12px}}
-.pending{{color:#b35900;font-weight:600}}.shared{{color:#2a7a2a}}code{{font-size:12px}}
-</style></head><body>
-<h1>Artifacts by owning account</h1>
-<p>Updated {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC by {esc(PROG)} {__version__}. Share each pending artifact with the
-other accounts on claude.ai, then mark it with the command next to it. "Open all pending" opens one tab per artifact: allow pop-ups
-for this page if only one opens.</p>
+:root{{--bg:#f7f7f5;--card:#fff;--fg:#1d1d1f;--muted:#6e6e73;--line:#e6e6e3;--accent:#c96442;--accent-fg:#fff;
+--ok:#2f7d4f;--ok-bg:#e7f4ec;--warn:#a6560c;--warn-bg:#fdf0e1;--code:#f2f2ef;--radius:12px}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#161615;--card:#1f1f1e;--fg:#ececea;--muted:#9a9a96;--line:#2e2e2c;
+--ok:#7fd1a0;--ok-bg:#1d3326;--warn:#f0b26b;--warn-bg:#3a2a17;--code:#2a2a28}}}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",
+Inter,system-ui,sans-serif;-webkit-font-smoothing:antialiased}}
+.wrap{{max-width:980px;margin:0 auto;padding:40px 24px 64px}}
+header{{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;flex-wrap:wrap;margin-bottom:24px}}
+h1{{font-size:26px;letter-spacing:-.02em;margin:0 0 4px}}
+.sub{{color:var(--muted);margin:0;max-width:56ch}}
+.stat{{text-align:right}}.stat b{{font-size:28px;display:block;line-height:1;color:var(--accent)}}
+.stat span{{color:var(--muted);font-size:12px}}
+.tabs{{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px}}
+.tab{{font:inherit;font-weight:500;color:var(--muted);background:transparent;border:1px solid var(--line);
+border-radius:999px;padding:6px 8px 6px 14px;cursor:pointer;display:flex;align-items:center;gap:8px}}
+.tab:hover{{color:var(--fg)}}.tab.on{{background:var(--fg);color:var(--bg);border-color:var(--fg)}}
+.badge{{font-size:12px;min-width:22px;text-align:center;border-radius:999px;padding:0 7px;background:var(--code);
+color:var(--muted)}}.badge.warn{{background:var(--accent);color:var(--accent-fg)}}
+.panel{{display:none}}.panel.on{{display:block}}
+.card{{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:18px 20px;
+margin-bottom:16px}}
+h2{{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 10px}}
+.chips{{display:flex;flex-wrap:wrap;gap:8px}}
+.chip{{font:inherit;display:flex;align-items:center;gap:8px;background:var(--code);border:1px solid transparent;
+border-radius:8px;padding:6px 10px;color:var(--fg);cursor:pointer}}
+.chip:hover{{border-color:var(--line)}}.chip b{{font-weight:600}}.chip span{{color:var(--muted)}}
+.chip i{{font-style:normal;color:var(--muted)}}
+.bulk{{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:16px;padding-top:16px;
+border-top:1px solid var(--line)}}
+.primary{{font:inherit;font-weight:600;background:var(--accent);color:var(--accent-fg);border:0;border-radius:8px;
+padding:8px 14px;cursor:pointer}}.primary:hover{{filter:brightness(1.05)}}
+.cmd{{display:flex;align-items:center;gap:4px;min-width:0}}
+code{{font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);border-radius:6px;
+padding:4px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.icon{{font:inherit;background:transparent;border:1px solid var(--line);border-radius:6px;color:var(--muted);
+cursor:pointer;width:28px;height:26px}}.icon:hover{{color:var(--fg)}}
+.toolbar{{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px}}
+.seg{{display:flex;background:var(--code);border-radius:8px;padding:3px}}
+.seg button{{font:inherit;background:transparent;border:0;border-radius:6px;padding:4px 12px;color:var(--muted);
+cursor:pointer}}.seg button.on{{background:var(--card);color:var(--fg);box-shadow:0 1px 2px rgba(0,0,0,.08)}}
+.seg span{{opacity:.7;margin-left:2px}}
+input[type=search]{{font:inherit;flex:1;min-width:200px;max-width:320px;background:var(--card);color:var(--fg);
+border:1px solid var(--line);border-radius:8px;padding:6px 10px}}
+.list{{list-style:none;margin:0;padding:0;background:var(--card);border:1px solid var(--line);
+border-radius:var(--radius);overflow:hidden}}
+.item{{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,300px);gap:16px;align-items:center;
+padding:12px 18px;border-top:1px solid var(--line)}}.item:first-child{{border-top:0}}
+.item.hide{{display:none}}.item.is-shared .main a{{color:var(--muted)}}
+.main a{{color:var(--fg);font-weight:600;text-decoration:none}}.main a:hover{{color:var(--accent)}}
+.meta{{color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.pill{{font-size:12px;font-weight:600;border-radius:999px;padding:2px 10px}}
+.pill.ok{{color:var(--ok);background:var(--ok-bg)}}.pill.warn{{color:var(--warn);background:var(--warn-bg)}}
+.done{{color:var(--ok);font-size:12px}}
+.empty,.none{{padding:24px;text-align:center;color:var(--muted)}}
+.hint{{color:var(--muted);margin:0}}
+footer{{color:var(--muted);font-size:12px;margin-top:24px}}
+.toast{{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(20px);opacity:0;
+background:var(--fg);color:var(--bg);padding:8px 14px;border-radius:8px;transition:.2s;pointer-events:none}}
+.toast.on{{opacity:1;transform:translateX(-50%)}}
+@media (max-width:720px){{.item{{grid-template-columns:1fr auto}}.item .cmd,.item .done{{grid-column:1/-1}}}}
+</style></head><body><div class="wrap">
+<header><div><h1>Artifacts</h1><p class="sub">claude.ai keeps each artifact in the account that published it.
+Share the pending ones with the other accounts, then mark them shared with the command next to each.</p></div>
+<div class="stat"><b>{total_pending}</b><span>pending of {len(items)}</span></div></header>
 {body}
+<footer>Updated {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC by {esc(PROG)} {__version__}. "Open pending" opens one
+tab per artifact: allow pop-ups for this page if only one opens.</footer>
+</div><div class="toast" id="toast">Copied</div>
 <script>
-const tabs=[...document.querySelectorAll('.tab')],panels=[...document.querySelectorAll('.panel')];
+const $$=(s,r=document)=>[...r.querySelectorAll(s)];
+const tabs=$$('.tab'),panels=$$('.panel'),toast=document.getElementById('toast');
 function show(n){{tabs.forEach(t=>t.classList.toggle('on',t.dataset.tab==n));
-panels.forEach(p=>p.classList.toggle('on',p.dataset.tab==n));location.hash=n;}}
+panels.forEach(p=>p.classList.toggle('on',p.dataset.tab==n));history.replaceState(null,'','#'+n);}}
 tabs.forEach(t=>t.onclick=()=>show(t.dataset.tab));
-if(tabs.length){{const h=location.hash.slice(1);show(tabs.some(t=>t.dataset.tab==h)?h:tabs[0].dataset.tab);}}
-document.querySelectorAll('.copy').forEach(b=>b.onclick=()=>navigator.clipboard.writeText(b.dataset.copy)
-.then(()=>{{b.textContent='copied';setTimeout(()=>b.textContent='copy',1200);}}));
-document.querySelectorAll('.open-all').forEach(b=>b.onclick=()=>JSON.parse(b.dataset.urls)
-.forEach(u=>window.open(u,'_blank','noopener')));
+if(tabs.length){{const h=location.hash.slice(1);show(tabs.some(t=>t.dataset.tab==h)?h:(tabs.find(t=>t.querySelector('.badge.warn'))||tabs[0]).dataset.tab);}}
+function ping(msg){{toast.textContent=msg;toast.classList.add('on');setTimeout(()=>toast.classList.remove('on'),1200);}}
+$$('.copy').forEach(b=>b.onclick=()=>navigator.clipboard.writeText(b.dataset.copy).then(()=>ping('Copied'),
+()=>ping('Copy failed: select the text')));
+$$('.open-all').forEach(b=>b.onclick=()=>JSON.parse(b.dataset.urls).forEach(u=>window.open(u,'_blank','noopener')));
+panels.forEach(p=>{{let filter='pending',q='';const items=$$('.item',p),list=p.querySelector('.list');
+let none=document.createElement('li');none.className='none';none.textContent='Nothing here.';
+function apply(){{let shown=0;items.forEach(i=>{{const ok=(filter=='all'||i.dataset.state==filter)&&
+i.dataset.search.includes(q);i.classList.toggle('hide',!ok);shown+=ok;}});
+if(items.length){{if(!shown)list.appendChild(none);else none.remove();}}}}
+$$('.seg button',p).forEach(b=>b.onclick=()=>{{filter=b.dataset.filter;
+$$('.seg button',p).forEach(x=>x.classList.toggle('on',x==b));apply();}});
+const s=p.querySelector('input[type=search]');if(s)s.oninput=()=>{{q=s.value.toLowerCase();apply();}};apply();}});
 </script></body></html>
 """
 

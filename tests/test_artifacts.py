@@ -51,6 +51,9 @@ class ArtifactsTests(unittest.TestCase):
         self.h.add_card("acctA", "orgA", "S1", publishedArtifacts=[art("one", self.t), art("two", self.t)])
         self.watch()
         self.assertEqual(self.h.relay("artifacts", "email", "great", "great@example.com").returncode, 0)
+        r = self.h.relay("artifacts", "email", "great", "EMAIL")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("is not an email address", r.stderr)
         r = self.h.relay("artifacts", "shared", "https://claude.ai/artifact/one")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = self.h.relay("artifacts").stdout

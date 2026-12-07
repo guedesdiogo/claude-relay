@@ -2639,6 +2639,9 @@ def cmd_artifacts(args):
     if args.action == "email":
         if not (args.target and args.extra):
             die(f"Usage: {PROG} artifacts email <account> <address>")
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", args.extra):
+            die(f"{args.extra!r} is not an email address. Use the address the account signs in with on claude.ai, "
+                f"e.g. {PROG} artifacts email {args.target} you@example.com")
         save_artifacts(lambda d: d["emails"].__setitem__(args.target, args.extra))
         say(f"{args.target}: {args.extra}", "green")
         return 0

@@ -176,8 +176,9 @@ Shells that are already open follow too. In an interactive zsh or bash, `claude.
 that runs before each prompt. The check reads the file's first line and loads the file again when
 that line has changed. The line changes when Claude Desktop moves to another account, when you link
 that account, and when its token is added on that machine. So an open terminal picks up the new
-account at its next prompt, at most one `watch` pass (30 s) after the change. The check starts no
-process and keeps `$?`. Shells opened before 2.6.0 never got the check: open them once more. A
+account at its next prompt, one `watch` pass (30 s) after the change, or on a host after the first
+pass that reaches it. The check starts no process and keeps `$?`. It also replaces a token you
+exported by hand in that shell. Shells opened before 2.6.0 never got the check: open them once more. A
 `claude` that is already running keeps its token; `claude-relay run` moves it at the end of its
 turn. Turn it all off with `claude-relay config follow_desktop false`: the next `watch` pass removes
 `claude.env`. Shells already open keep their token, and new shells do not get one.

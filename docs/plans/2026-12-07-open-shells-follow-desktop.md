@@ -54,7 +54,10 @@ current kernels turn off input injection (TIOCSTI). The shell has to notice the 
 
 - Shells opened before this version never got the check. They follow once they are opened again.
 - A token replaced under the same name does not change the first line, so open shells keep the old
-  one until they are opened again.
+  one until they are opened again. Neither does a change of the account's store (file to Keychain).
+- Only the store saying the token is absent (the Keychain's errSecItemNotFound, or no file) counts
+  as missing. A locked Keychain does not flip the first line.
+- A token exported by hand in an open shell is replaced at the next reload.
 - With `follow_desktop false`, `claude.env` is removed and open shells keep their token. New shells
   do not get one.
 - A `claude` process that is already running keeps its token. A `claude-relay run` session moves at

@@ -241,6 +241,16 @@ def token_get(name, store):
         return None
 
 
+def token_missing(name, store):
+    """Whether this machine has no token for `name`, as the store says. A locked Keychain or another
+    error is not a missing token: claude.env would otherwise flip, and open shells reload it in vain."""
+    if store == "keychain":
+        r = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name],
+                           capture_output=True, text=True)
+        return r.returncode == 44  # errSecItemNotFound; without -w the password is not read
+    return token_get(name, store) is None
+
+
 def token_delete(name, store):
     if store == "keychain":
         subprocess.run(["security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name],
@@ -416,8 +426,9 @@ _claude_relay_env_check() {{
   if [ -n "$_claude_relay_env_now" ] && [ "$_claude_relay_env_now" != "$_claude_relay_env_line" ]; then
     . {path}
   fi
-  unset _claude_relay_env_now
-  return $_claude_relay_env_status
+  set -- "$_claude_relay_env_status"
+  unset _claude_relay_env_now _claude_relay_env_status
+  return "$1"
 }}
 case $- in
   *i*)
@@ -452,7 +463,7 @@ def claude_env_text(cfg, name):
         else:
             read = f"cat {shlex.quote(str(TOKENS_DIR / name))}"
         first = f"# Written by {PROG}: `claude` started from a shell uses {name}, the account Claude Desktop uses"
-        first += "." if token_get(name, store) else f", once this machine has its token ({PROG} accounts add {name})."
+        first += f", once this machine has its token ({PROG} accounts add {name})." if token_missing(name, store) else "."
         text = (f"{first}\n"
                 f"export CLAUDE_RELAY_DESKTOP={shlex.quote(name)}\n"
                 f'_claude_relay_token="$({read} 2>/dev/null)"\n'

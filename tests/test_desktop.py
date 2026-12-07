@@ -675,10 +675,32 @@ class DesktopTests(unittest.TestCase):
                   '"$RELAY_PY" "$RELAY_CLI" accounts add home --token-file "$TOKEN_FILE" >/dev/null 2>&1\n'
                   '"$RELAY_PY" "$RELAY_CLI" desktop --ignore-running --existing-cards-only >/dev/null 2>&1\n'
                   '_claude_relay_env_check\n'
-                  'printf "after=%s %s\\n" "${CLAUDE_CODE_OAUTH_TOKEN-unset}" "$CLAUDE_RELAY_DESKTOP"\n')
+                  'printf "after=%s %s\\n" "${CLAUDE_CODE_OAUTH_TOKEN-unset}" "$CLAUDE_RELAY_DESKTOP"\n'
+                  'printf "left=%s\\n" "${_claude_relay_env_status-none}"\n')
         r = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True,
                            env=self.shell_env(TOKEN_FILE=str(token_file)), timeout=120)
-        self.assertEqual(r.stdout, f"before=unset\nsame=unset\nafter={TOKEN_H} home\n", r.stderr)
+        self.assertEqual(r.stdout, f"before=unset\nsame=unset\nafter={TOKEN_H} home\nleft=none\n", r.stderr)
+
+    def test_only_a_token_the_keychain_does_not_have_counts_as_missing(self):
+        self.assertEqual(self.h.relay("accounts", "link", "home", "acctB").returncode, 0)
+        config = self.h.root / ".config" / "claude-relay" / "config.json"
+        cfg = json.loads(config.read_text())
+        for acc in cfg["accounts"]:
+            acc["store"] = "keychain"
+        config.write_text(json.dumps(cfg))
+        self.h.desktop_login("acctB")
+        (self.h.cards / "acctB" / "orgB").mkdir(parents=True)
+        fake = self.h.bin / "security"
+        # 44 is errSecItemNotFound. 36 (a locked Keychain) or any other error says nothing about the
+        # token, so open shells must not be sent to reload claude.env without one.
+        for code, missing in ((36, False), (44, True), (0, False)):
+            with self.subTest(exit=code):
+                fake.write_text(f"#!/bin/sh\nexit {code}\n")
+                fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+                self.assertEqual(self.h.run("--existing-cards-only").returncode, 0)
+                first = self.h.claude_env().read_text().split("\n", 1)[0]
+                self.assertIn("uses home, the account Claude Desktop uses", first)
+                self.assertEqual("once this machine has its token" in first, missing, first)
 
     def test_shells_that_are_not_interactive_install_no_check(self):
         bash = shutil.which("bash")

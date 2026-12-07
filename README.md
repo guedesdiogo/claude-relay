@@ -170,8 +170,18 @@ signed in to, on the Mac and on the hosts you added with `remote add`. The file 
 each shell starts, it reads that account's token from the machine's own store (Keychain or
 `tokens/`), so every machine needs the token (`claude-relay accounts add NAME` there). After copying
 the sessions, `desktop` says for the Mac and for each host whether a new shell uses that account,
-and what to fix when it does not. Shells already open keep the token they started with. Turn it off
-with `claude-relay config follow_desktop false`: the next `watch` pass removes `claude.env`.
+and what to fix when it does not.
+
+Shells that are already open follow too. In an interactive zsh or bash, `claude.env` adds a check
+that runs before each prompt. The check reads the file's first line and loads the file again when
+that line has changed. The line changes when Claude Desktop moves to another account, when you link
+that account, and when its token is added on that machine. So an open terminal picks up the new
+account at its next prompt, one `watch` pass (30 s) after the change, or on a host after the first
+pass that reaches it. The check starts no process and keeps `$?`. It also replaces a token you
+exported by hand in that shell. Shells opened before 2.6.0 never got the check: open them once more. A
+`claude` that is already running keeps its token; `claude-relay run` moves it at the end of its
+turn. Turn it all off with `claude-relay config follow_desktop false`: the next `watch` pass removes
+`claude.env`. Shells already open keep their token, and new shells do not get one.
 
 ---
 
@@ -279,7 +289,9 @@ owns it.
    Desktop uses (its `accounts link` name). `claude-relay run` starts on that account, and a running
    session moves to it at the end of its current turn, resuming the same conversation. This holds
    whether you switched Claude Desktop by hand or because of a limit. If that account is exhausted
-   or has no token on that machine, `run` uses another one. Turn this off with
+   or has no token on that machine, `run` uses another one. Shells that load `claude.env`, including
+   the ones already open, export that account's token from their next prompt on
+   ([Terminal, step 4](#4-every-claude-on-the-account-claude-desktop-uses)). Turn this off with
    `claude-relay config follow_desktop false`.
 
 **What you still do:**
@@ -524,7 +536,7 @@ account the first time you open the Code tab with it.
 have separate logins. Load `claude.env` in your shells
 ([Terminal, step 4](#4-every-claude-on-the-account-claude-desktop-uses)) and use `claude-relay run`.
 `claude-relay desktop` says, for the Mac and each host, whether a new shell uses Claude Desktop's
-account.
+account. A shell opened before 2.6.0 does not check `claude.env` before its prompts: open it again.
 
 **"Claude can't use thinking from another organization"** — The session was continued in another
 account than the one that wrote its thinking. See **Thinking** under

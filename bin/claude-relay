@@ -47,7 +47,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "2.5.0"
+__version__ = "2.6.0"
 
 PROG = "claude-relay"
 HOME = Path.home()
@@ -241,6 +241,16 @@ def token_get(name, store):
         return None
 
 
+def token_missing(name, store):
+    """Whether this machine has no token for `name`, as the store says. A locked Keychain or another
+    error is not a missing token: claude.env would otherwise flip, and open shells reload it in vain."""
+    if store == "keychain":
+        r = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name],
+                           capture_output=True, text=True)
+        return r.returncode == 44  # errSecItemNotFound; without -w the password is not read
+    return token_get(name, store) is None
+
+
 def token_delete(name, store):
     if store == "keychain":
         subprocess.run(["security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name],
@@ -405,26 +415,63 @@ def follows_desktop(cfg):
     return bool(cfg["accounts"]) and cfg.get("follow_desktop", True)
 
 
+CLAUDE_ENV_CHECK = """\
+# A shell that is already open loads this file again at its next prompt when the first line changes.
+# The check runs only shell builtins, so a prompt starts no process, and it keeps $?.
+_claude_relay_env_line={line}
+_claude_relay_env_check() {{
+  _claude_relay_env_status=$?
+  _claude_relay_env_now=
+  [ -r {path} ] && IFS= read -r _claude_relay_env_now < {path}
+  if [ -n "$_claude_relay_env_now" ] && [ "$_claude_relay_env_now" != "$_claude_relay_env_line" ]; then
+    . {path}
+  fi
+  set -- "$_claude_relay_env_status"
+  unset _claude_relay_env_now _claude_relay_env_status
+  return "$1"
+}}
+case $- in
+  *i*)
+    if [ -n "${{ZSH_VERSION-}}" ]; then
+      autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook precmd _claude_relay_env_check
+    elif [ -n "${{BASH_VERSION-}}" ]; then
+      case ";${{PROMPT_COMMAND-}};" in
+        *";_claude_relay_env_check;"*) ;;
+        *) PROMPT_COMMAND="_claude_relay_env_check${{PROMPT_COMMAND:+;$PROMPT_COMMAND}}" ;;
+      esac
+    fi ;;
+esac
+"""
+
+
 def claude_env_text(cfg, name):
     """claude.env for `name`, the account Claude Desktop uses. The shell startup files source it, so
     `claude` started from a shell uses that account too: a terminal, and `claude -p` from a Code-tab
     session's Bash tool, which does not get Claude Desktop's token. It holds no token: it reads `name`'s
-    token from this machine's store as each shell starts, so a token added later counts at once."""
+    token from this machine's store as each shell starts. Interactive zsh and bash also check its first
+    line before each prompt and load it again when the line changes, so a shell that is already open
+    follows too. The first line changes with the account and with whether this machine has its token."""
     acc = find_account(cfg, name)
     if acc is None:
-        return (f"# Written by {PROG}: Claude Desktop uses {name}, which is not linked to a {PROG} account\n"
+        text = (f"# Written by {PROG}: Claude Desktop uses {name}, which is not linked to a {PROG} account\n"
                 f"# ({PROG} accounts link NAME {name}), so `claude` started from a shell uses its own login.\n"
                 "export CLAUDE_RELAY_DESKTOP=\nunset CLAUDE_CODE_OAUTH_TOKEN\n")
-    if acc.get("store", "file") == "keychain":
-        read = f"security find-generic-password -s {shlex.quote(KEYCHAIN_SERVICE)} -a {shlex.quote(name)} -w"
     else:
-        read = f"cat {shlex.quote(str(TOKENS_DIR / name))}"
-    return (f"# Written by {PROG}: `claude` started from a shell uses {name}, the account Claude Desktop uses.\n"
-            f"export CLAUDE_RELAY_DESKTOP={shlex.quote(name)}\n"
-            f'_claude_relay_token="$({read} 2>/dev/null)"\n'
-            'if [ -n "$_claude_relay_token" ]; then export CLAUDE_CODE_OAUTH_TOKEN="$_claude_relay_token"; '
-            "else unset CLAUDE_CODE_OAUTH_TOKEN; fi\n"
-            "unset _claude_relay_token\n")
+        store = acc.get("store", "file")
+        if store == "keychain":
+            read = f"security find-generic-password -s {shlex.quote(KEYCHAIN_SERVICE)} -a {shlex.quote(name)} -w"
+        else:
+            read = f"cat {shlex.quote(str(TOKENS_DIR / name))}"
+        first = f"# Written by {PROG}: `claude` started from a shell uses {name}, the account Claude Desktop uses"
+        first += f", once this machine has its token ({PROG} accounts add {name})." if token_missing(name, store) else "."
+        text = (f"{first}\n"
+                f"export CLAUDE_RELAY_DESKTOP={shlex.quote(name)}\n"
+                f'_claude_relay_token="$({read} 2>/dev/null)"\n'
+                'if [ -n "$_claude_relay_token" ]; then export CLAUDE_CODE_OAUTH_TOKEN="$_claude_relay_token"; '
+                "else unset CLAUDE_CODE_OAUTH_TOKEN; fi\n"
+                "unset _claude_relay_token\n")
+    return text + CLAUDE_ENV_CHECK.format(line=shlex.quote(text.split("\n", 1)[0]),
+                                          path=shlex.quote(str(CLAUDE_ENV)))
 
 
 def write_claude_env(cfg, name):

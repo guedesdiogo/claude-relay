@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.6.1 — 2026-12-07
+
+- The first choice (`*` in `accounts list`) now also follows Claude Desktop when you link its
+  account after the switch. Until now `watch` moved it only on the pass that saw the switch. When
+  the account was not linked yet, `*` stayed on the old account on the Mac and on every host.
+  `claude-relay use NAME` still picks another first choice until the next switch.
+
 ## 2.6.0 — 2026-12-07
 
 - Shells that are already open now follow Claude Desktop too. Until now only new shells loaded

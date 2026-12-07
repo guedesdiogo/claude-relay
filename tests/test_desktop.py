@@ -15,6 +15,7 @@ SHIM = ROOT / "bin" / "claude-session-restorer"
 CARDS_REL = Path("Library") / "Application Support" / "Claude" / "claude-code-sessions"
 NOT_AN_ANCESTOR = 9999999  # above pid_max on macOS and Linux, so never a real process
 TOKEN_W = "sk-ant-oat01-" + "w" * 95  # 108 characters, like a token from `claude setup-token`
+TOKEN_H = "sk-ant-oat01-" + "h" * 95
 
 
 class FakeHome:
@@ -617,6 +618,102 @@ class DesktopTests(unittest.TestCase):
         r = self.h.run("--dry-run")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(self.h.claude_env().exists())
+
+    def shell_env(self, **extra):
+        return dict(self.h.env(), RELAY_PY=sys.executable, RELAY_CLI=str(CLI), **extra)
+
+    def test_open_shells_follow_a_switch_at_their_next_prompt(self):
+        self.h.add_account("work", TOKEN_W, "acctA")
+        self.h.add_account("home", TOKEN_H, "acctB")
+        (self.h.cards / "acctB" / "orgB").mkdir(parents=True)
+        # Each line is read at the shell's prompt, so the prompt hooks run between lines. The
+        # PROMPT_COMMAND set first shows what a prompt theme placed after the check sees in $?.
+        hooks = {"bash": 'PROMPT_COMMAND=\'printf "seen=%s\\n" "$?"\'\n',
+                 "zsh": ""}
+        shown = {"bash": 'printf "hooks=%s\\n" "$PROMPT_COMMAND"\n',
+                 "zsh": 'printf "hooks=%s\\n" "${(j:,:)precmd_functions}"\n'}
+        args = {"bash": ["--noprofile", "--norc", "-i"], "zsh": ["-f", "-i"]}
+        shells = [(n, shutil.which(n)) for n in ("bash", "zsh") if shutil.which(n)]
+        self.assertTrue(shells)
+        for name, path in shells:
+            with self.subTest(shell=name):
+                self.h.desktop_login("acctA")
+                self.assertEqual(self.h.run("--existing-cards-only").returncode, 0)
+                self.h.desktop_login("acctB")
+                script = (hooks[name]
+                          + '. "$HOME/.config/claude-relay/claude.env"\n'
+                          + '. "$HOME/.config/claude-relay/claude.env"\n'
+                          + shown[name]
+                          + 'printf "before=%s\\n" "${CLAUDE_CODE_OAUTH_TOKEN-unset}"\n'
+                          + '"$RELAY_PY" "$RELAY_CLI" desktop --ignore-running --existing-cards-only >/dev/null 2>&1\n'
+                          + 'printf "after=%s %s\\n" "${CLAUDE_CODE_OAUTH_TOKEN-unset}" "$CLAUDE_RELAY_DESKTOP"\n'
+                          + 'false\n'
+                          + 'printf "done\\n"\n')
+                r = subprocess.run([path, *args[name]], input=script, capture_output=True, text=True,
+                                   env=self.shell_env(), timeout=120)
+                if name == "bash":
+                    self.assertIn('hooks=_claude_relay_env_check;printf "seen=%s\\n" "$?"\n', r.stdout)
+                    self.assertIn("seen=1\n", r.stdout)  # the check keeps $? for what runs after it
+                else:
+                    self.assertIn("hooks=_claude_relay_env_check\n", r.stdout)
+                self.assertIn(f"before={TOKEN_W}\n", r.stdout)
+                self.assertIn(f"after={TOKEN_H} home\n", r.stdout)
+                self.assertIn("done\n", r.stdout)
+
+    def test_open_shell_gets_a_token_added_after_it_started(self):
+        self.h.add_account("work", TOKEN_W, "acctA")
+        self.assertEqual(self.h.relay("accounts", "link", "home", "acctB").returncode, 0)  # no token yet
+        self.h.desktop_login("acctB")
+        (self.h.cards / "acctB" / "orgB").mkdir(parents=True)
+        self.assertEqual(self.h.run("--existing-cards-only").returncode, 0)
+        token_file = self.h.root / "token-home"
+        token_file.write_text(TOKEN_H + "\n")
+        script = ('. "$HOME/.config/claude-relay/claude.env"\n'
+                  'printf "before=%s\\n" "${CLAUDE_CODE_OAUTH_TOKEN-unset}"\n'
+                  '_claude_relay_env_check\n'
+                  'printf "same=%s\\n" "${CLAUDE_CODE_OAUTH_TOKEN-unset}"\n'
+                  '"$RELAY_PY" "$RELAY_CLI" accounts add home --token-file "$TOKEN_FILE" >/dev/null 2>&1\n'
+                  '"$RELAY_PY" "$RELAY_CLI" desktop --ignore-running --existing-cards-only >/dev/null 2>&1\n'
+                  '_claude_relay_env_check\n'
+                  'printf "after=%s %s\\n" "${CLAUDE_CODE_OAUTH_TOKEN-unset}" "$CLAUDE_RELAY_DESKTOP"\n'
+                  'printf "left=%s\\n" "${_claude_relay_env_status-none}"\n')
+        r = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True,
+                           env=self.shell_env(TOKEN_FILE=str(token_file)), timeout=120)
+        self.assertEqual(r.stdout, f"before=unset\nsame=unset\nafter={TOKEN_H} home\nleft=none\n", r.stderr)
+
+    def test_only_a_token_the_keychain_does_not_have_counts_as_missing(self):
+        self.assertEqual(self.h.relay("accounts", "link", "home", "acctB").returncode, 0)
+        config = self.h.root / ".config" / "claude-relay" / "config.json"
+        cfg = json.loads(config.read_text())
+        for acc in cfg["accounts"]:
+            acc["store"] = "keychain"
+        config.write_text(json.dumps(cfg))
+        self.h.desktop_login("acctB")
+        (self.h.cards / "acctB" / "orgB").mkdir(parents=True)
+        fake = self.h.bin / "security"
+        # 44 is errSecItemNotFound. 36 (a locked Keychain) or any other error says nothing about the
+        # token, so open shells must not be sent to reload claude.env without one.
+        for code, missing in ((36, False), (44, True), (0, False)):
+            with self.subTest(exit=code):
+                fake.write_text(f"#!/bin/sh\nexit {code}\n")
+                fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+                self.assertEqual(self.h.run("--existing-cards-only").returncode, 0)
+                first = self.h.claude_env().read_text().split("\n", 1)[0]
+                self.assertIn("uses home, the account Claude Desktop uses", first)
+                self.assertEqual("once this machine has its token" in first, missing, first)
+
+    def test_shells_that_are_not_interactive_install_no_check(self):
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("no bash")
+        self.h.add_account("work", TOKEN_W, "acctA")
+        self.h.desktop_login("acctA")
+        (self.h.cards / "acctA" / "orgA").mkdir(parents=True, exist_ok=True)
+        self.assertEqual(self.h.run("--existing-cards-only").returncode, 0)
+        r = subprocess.run([bash, "--noprofile", "--norc", "-c",
+                            '. "$HOME/.config/claude-relay/claude.env"; printf %s "${PROMPT_COMMAND-unset}"'],
+                           capture_output=True, text=True, env=self.shell_env())
+        self.assertEqual(r.stdout, "unset", r.stderr)
 
     def test_desktop_account_nested_key_and_other_file(self):
         self.h.desktop_login("acctB", filename="claude_desktop_config.json", nested=True)

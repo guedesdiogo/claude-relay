@@ -1,17 +1,26 @@
 # Changelog
 
-## 2.5.2 — 2026-12-06
+## 2.6.1 — 2026-12-07
 
 - A cleaner `artifacts.html`: account tabs with pending counts, the other accounts' emails as copy
   chips, Pending/All/Shared filters and a search box, status pills, a copy button for each command,
   light and dark themes. It opens on the first account with pending artifacts.
 - `artifacts email` refuses a value that is not an email address.
-
-## 2.5.1 — 2026-12-06
-
 - `service install` no longer fails with "Bootstrap failed: 5: Input/output error" when `watch` was
   already installed: `launchctl bootout` returns before launchd removes the old agent, so the
   bootstrap is now tried again for up to 10 seconds.
+
+## 2.6.0 — 2026-12-07
+
+- Shells that are already open now follow Claude Desktop too. Until now only new shells loaded
+  `claude.env`, so a terminal opened before a switch kept its old token for `command claude`,
+  `claude -p` and scripts.
+  - In an interactive zsh or bash, `claude.env` adds a check that runs before each prompt. The check
+    reads the file's first line and loads the file again when that line changes. It starts no
+    process and keeps `$?`. Loading the file twice adds it once, and non-interactive shells skip it.
+  - The first line now also says whether this machine has the account's token. So a switch, an
+    `accounts link`, and an `accounts add` all reach open shells, at most one `watch` pass later.
+  - Shells opened before 2.6.0 never got the check: open them once more.
 
 ## 2.5.0 — 2026-12-05
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.5.1 — 2026-12-06
+
+- `service install` no longer fails with "Bootstrap failed: 5: Input/output error" when `watch` was
+  already installed: `launchctl bootout` returns before launchd removes the old agent, so the
+  bootstrap is now tried again for up to 10 seconds.
+
 ## 2.5.0 — 2026-12-05
 
 - Artifacts index. Each `watch` pass lists the artifacts published from Code-tab sessions by the

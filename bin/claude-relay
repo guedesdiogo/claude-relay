@@ -47,7 +47,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "2.5.0"
+__version__ = "2.5.1"
 
 PROG = "claude-relay"
 HOME = Path.home()
@@ -2599,6 +2599,9 @@ def cmd_watch(args):
 # ---------------------------------------------------------------------------
 # `claude-relay service`: run `watch` as a launchd agent (macOS)
 # ---------------------------------------------------------------------------
+BOOTSTRAP_TRIES = 20
+
+
 def launch_agent_plist():
     return HOME / "Library" / "LaunchAgents" / f"{LAUNCH_LABEL}.plist"
 
@@ -2630,7 +2633,13 @@ def cmd_service(args):
                 "ProcessType": "Background", "StandardOutPath": str(WATCH_LOG), "StandardErrorPath": str(WATCH_LOG),
                 "EnvironmentVariables": {"PATH": os.environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"},
             }, f)
-        r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+        # bootout returns before launchd has removed the old agent, and bootstrap fails with error 5
+        # until it has: try again for a few seconds.
+        for _ in range(BOOTSTRAP_TRIES):
+            r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
+            if r.returncode == 0:
+                break
+            time.sleep(0.5)
         if r.returncode != 0:
             say(f"launchctl could not start {plist}: {(r.stderr or '').strip()}", "red")
             return 1

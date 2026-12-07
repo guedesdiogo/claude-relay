@@ -745,6 +745,17 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(self.plist.exists())
         self.assertIn(f"bootout gui/{os.getuid()}/io.github.guedesdiogo.claude-relay", self.log.read_text())
 
+    def test_install_waits_for_the_old_agent_to_go(self):
+        """launchd removes the old agent after bootout returns; until then bootstrap fails with error 5."""
+        count = self.h.root / "bootstrap.count"
+        (self.h.bin / "launchctl").write_text(
+            f"#!/bin/sh\necho \"$@\" >> '{self.log}'\n"
+            f"if [ \"$1\" = bootstrap ]; then n=$(cat '{count}' 2>/dev/null || echo 0); echo $((n+1)) > '{count}'\n"
+            "  if [ $n -lt 2 ]; then echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5; fi; fi\n")
+        r = self.h.relay("service", "install")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.log.read_text().count("bootstrap "), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

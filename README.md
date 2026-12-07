@@ -289,7 +289,9 @@ owns it.
    Desktop uses (its `accounts link` name). `claude-relay run` starts on that account, and a running
    session moves to it at the end of its current turn, resuming the same conversation. This holds
    whether you switched Claude Desktop by hand or because of a limit. If that account is exhausted
-   or has no token on that machine, `run` uses another one. Shells that load `claude.env`, including
+   or has no token on that machine, `run` uses another one. The first choice (`*` in
+   `accounts list`) moves to it too, also when you link the account after the switch;
+   `claude-relay use NAME` picks another one until the next switch. Shells that load `claude.env`, including
    the ones already open, export that account's token from their next prompt on
    ([Terminal, step 4](#4-every-claude-on-the-account-claude-desktop-uses)). Turn this off with
    `claude-relay config follow_desktop false`.

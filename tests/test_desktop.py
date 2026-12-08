@@ -50,8 +50,9 @@ class FakeHome:
     def claude_env(self, home=None):
         return (home or self.root) / ".config" / "claude-relay" / "claude.env"
 
-    def login(self, account, org):
-        (self.root / ".claude.json").write_text(json.dumps(
+    def login(self, account, org, home=None):
+        """Claude Code's own login (`claude /login`), as it caches it in ~/.claude.json."""
+        (home or self.root).joinpath(".claude.json").write_text(json.dumps(
             {"numStartups": 3, "oauthAccount": {"accountUuid": account, "organizationUuid": org,
                                                 "emailAddress": "cli@example.com"}}))
 
@@ -544,13 +545,22 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("Detected from     : ", r.stdout)
         self.assertEqual([c["cliSessionId"] for c in self.h.cards_of("acctB", "orgB")], ["S1"])
         self.assertIn("acctB/orgB: 1 card(s)  <- logged in", self.h.run("--list").stdout)
-        self.assertIn("is signed in as cli@example.com", r.stdout)
+        self.assertIn("Claude Code's own login on this machine (`claude /login`) is cli@example.com, not acctB, "
+                      "the account Claude Desktop uses.", r.stdout)
         # Without claude-relay accounts the terminal is not claude-relay's: no claude.env, no note about it.
         self.assertFalse(self.h.claude_env().exists())
         self.assertNotIn("claude.env", r.stdout)
 
+    def test_no_login_note_when_the_login_is_the_desktop_account(self):
+        self.h.login("acctB", "orgB")
+        self.h.desktop_login("acctB")
+        (self.h.cards / "acctB" / "orgB").mkdir(parents=True)
+        r = self.h.run("--existing-cards-only")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Claude Code's own login", r.stdout)
+
     def test_shells_use_the_desktop_account(self):
-        self.h.login("acctA", "orgA")  # the `claude` login is another account; the shells' token wins
+        self.h.login("acctA", "orgA")  # the `claude` login is another account; the shells' token wins over it
         self.h.add_account("work", TOKEN_W, "acctB")
         self.h.desktop_login("acctB")
         (self.h.cards / "acctB" / "orgB").mkdir(parents=True)
@@ -558,7 +568,9 @@ class DesktopTests(unittest.TestCase):
         r = self.h.run("--existing-cards-only")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("`claude` started from a shell on this machine uses work, like Claude Desktop.", r.stdout)
-        self.assertNotIn("is signed in as", r.stdout)
+        # A `claude` that gets no token, outside these shells, still uses the login: say so.
+        self.assertIn("Claude Code's own login on this machine (`claude /login`) is cli@example.com, not work, "
+                      "the account Claude Desktop uses.", r.stdout)
         env_file = self.h.claude_env()
         self.assertEqual(stat.S_IMODE(env_file.stat().st_mode), 0o600)
         self.assertIn("uses work, the account Claude Desktop uses", env_file.read_text())

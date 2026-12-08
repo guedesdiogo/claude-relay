@@ -420,6 +420,43 @@ class WatchTests(unittest.TestCase):
         self.assertIn("shells on this machine do not load", r.stdout)  # this Mac's ~/.zshenv does not load it
         self.assertNotIn(TOKEN_G, r.stdout + r.stderr + self.ssh_log.read_text())
 
+    def test_desktop_says_when_a_hosts_login_is_another_account(self):
+        self.h.relay("remote", "add", "devbox")
+        self.h.add_account("great", TOKEN_G, "acctG")
+        self.h.desktop_login("acctG")
+        (self.h.cards / "acctG" / "orgG").mkdir(parents=True)
+        self.h.relay_on_host("accounts", "link", "great", "acctG")
+        self.h.login("acctA", "orgA", home=self.h.remote)
+        r = self.h.run("--existing-cards-only")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Claude Code's own login on devbox (`claude /login`) is cli@example.com, not great, the "
+                      "account Claude Desktop uses. A `claude` there that gets no token from claude-relay uses "
+                      "cli@example.com. To change it, run `claude /login` there and sign in to great.", r.stdout)
+        self.assertNotIn("login on this machine", r.stdout)  # no login here
+        self.h.login("acctG", "orgG", home=self.h.remote)  # `claude /login` there
+        self.assertNotIn("Claude Code's own login", self.h.run("--existing-cards-only").stdout)
+
+    def test_watch_says_once_that_a_hosts_login_is_another_account(self):
+        self.h.relay("remote", "add", "devbox")
+        self.h.add_account("work", TOKEN_G, "acctA")
+        self.h.relay("accounts", "link", "home", "acctB")
+        self.h.login("acctA", "orgA", home=self.h.remote)
+        note = "Claude Code's own login on devbox (`claude /login`) is work, not home"
+        self.first_pass()  # Claude Desktop is on acctA, the host's login
+        self.assertNotIn("login", self.h.state()["watch"])
+        self.h.desktop_login("acctB")
+        self.assertIn(note, self.h.watch().stdout)
+        self.assertEqual(self.h.state()["watch"]["login"], {"devbox": ["acctA", "acctB"]})
+        self.assertNotIn(note, self.h.watch().stdout)  # said once
+        (self.h.remote / ".claude.json").write_text('{"oauthAccount": {"accou')  # read while half written
+        self.assertNotIn(note, self.h.watch().stdout)
+        self.assertEqual(self.h.state()["watch"]["login"], {"devbox": ["acctA", "acctB"]})
+        self.h.login("acctB", "orgB", home=self.h.remote)  # `claude /login` there
+        self.assertNotIn("own login on devbox", self.h.watch().stdout)
+        self.assertNotIn("login", self.h.state()["watch"])
+        self.h.login("acctA", "orgA", home=self.h.remote)  # back on the other account
+        self.assertIn(note, self.h.watch().stdout)
+
     def test_each_pass_points_shells_at_the_desktop_account(self):
         self.h.relay("remote", "add", "devbox")
         self.h.add_account("work", TOKEN_G, "acctA")

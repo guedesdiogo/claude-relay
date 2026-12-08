@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.6.4 — 2026-12-08
+
+- With `CLAUDE_CONFIG_DIR` set, claude-relay now reads Claude Code's own login (`claude /login`)
+  from `$CLAUDE_CONFIG_DIR/.claude.json`, where Claude Code keeps it then. Until now it always read
+  `~/.claude.json`, so the note from 2.6.3 about that login could be stale or missing, and
+  `desktop` without Claude Desktop's config could not find the account.
+- `service install` now passes `CLAUDE_CONFIG_DIR` on to `watch` when it is set. launchd gives
+  `watch` only the variables in its plist. If you set `CLAUDE_CONFIG_DIR` after installing the
+  service, run `claude-relay service install` again.
+
 ## 2.6.3 — 2026-12-08
 
 - claude-relay now says when Claude Code's own login (`claude /login`) on the Mac or on a host is

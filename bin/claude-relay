@@ -47,7 +47,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "2.6.3"
+__version__ = "2.6.4"
 
 PROG = "claude-relay"
 HOME = Path.home()
@@ -56,7 +56,8 @@ IS_MAC = sys.platform == "darwin"
 # Claude Code / Claude Desktop locations
 DEFAULT_PROJECTS = HOME / ".claude" / "projects"
 DEFAULT_CARDS = HOME / "Library" / "Application Support" / "Claude" / "claude-code-sessions"
-CLAUDE_JSON = HOME / ".claude.json"
+# Claude Code's login (`oauthAccount`); with CLAUDE_CONFIG_DIR set, Claude Code keeps it there (seen in 2.1.312)
+CLAUDE_JSON = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME) / ".claude.json"
 APP_NAME = "Claude"
 DESKTOP_CONFIG_FILES = ("config.json", "claude_desktop_config.json")
 
@@ -1570,7 +1571,7 @@ def resolve_org(cards_root, acct, cli):
 
 
 def read_current_account(cards_root):
-    """Return (account, org, source, problem). Claude Desktop's own config wins over ~/.claude.json."""
+    """Return (account, org, source, problem). Claude Desktop's own config wins over CLAUDE_JSON."""
     cli = read_cli_account()
     acct, path = read_desktop_account(cards_root.parent)
     if acct:
@@ -2808,11 +2809,14 @@ def cmd_service(args):
         RELAY_HOME.mkdir(parents=True, exist_ok=True)
         subprocess.run(["launchctl", "bootout", f"{domain}/{LAUNCH_LABEL}"], capture_output=True)
         plist.parent.mkdir(parents=True, exist_ok=True)
+        env = {"PATH": os.environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"}
+        if os.environ.get("CLAUDE_CONFIG_DIR"):
+            env["CLAUDE_CONFIG_DIR"] = os.environ["CLAUDE_CONFIG_DIR"]
         with open(plist, "wb") as f:
             plistlib.dump({
                 "Label": LAUNCH_LABEL, "ProgramArguments": watch_program(), "RunAtLoad": True, "KeepAlive": True,
                 "ProcessType": "Background", "StandardOutPath": str(WATCH_LOG), "StandardErrorPath": str(WATCH_LOG),
-                "EnvironmentVariables": {"PATH": os.environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"},
+                "EnvironmentVariables": env,
             }, f)
         # bootout returns before launchd has removed the old agent, and bootstrap fails with error 5
         # until it has: try again for a few seconds.

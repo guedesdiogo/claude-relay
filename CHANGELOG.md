@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.6.3 — 2026-12-08
+
+- claude-relay now says when Claude Code's own login (`claude /login`) on the Mac or on a host is
+  another account than Claude Desktop's. `desktop` says it for each machine it reaches. `watch`
+  says it once per machine, in its log and as a notification, and again only when the login or
+  Claude Desktop's account changes. A `claude` started without a token from claude-relay uses that
+  login. claude-relay reads the login and does not change it: run `claude /login` there.
+- `desktop` now gives this note on the Mac also when its shells already use Claude Desktop's
+  account. Until now it was shown only when they did not.
+
 ## 2.6.2 — 2026-12-07
 
 - A cleaner `artifacts.html`: account tabs with pending counts, the other accounts' emails as copy

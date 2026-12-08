@@ -170,7 +170,8 @@ signed in to, on the Mac and on the hosts you added with `remote add`. The file 
 each shell starts, it reads that account's token from the machine's own store (Keychain or
 `tokens/`), so every machine needs the token (`claude-relay accounts add NAME` there). After copying
 the sessions, `desktop` says for the Mac and for each host whether a new shell uses that account,
-and what to fix when it does not.
+and what to fix when it does not. It also says when Claude Code's own login there (`claude /login`)
+is another account, because a `claude` that gets no token, outside these shells, uses that login.
 
 Shells that are already open follow too. In an interactive zsh or bash, `claude.env` adds a check
 that runs before each prompt. The check reads the file's first line and loads the file again when
@@ -324,6 +325,9 @@ script to `python3 -` over SSH. Install claude-relay on a host (`remote install`
 `claude-relay run` there. Tokens are never copied between machines.
 
 A plain `claude` started without claude-relay keeps its own `/login` account and does not follow.
+When that login, on the Mac or on a host, is not the account Claude Desktop uses, `watch` says so
+once, in its log and as a notification. claude-relay does not change the login: run `claude /login`
+there.
 
 Errors from before `watch` started are ignored: it only knows which account they belong to from
 the moment it sees Claude Desktop signed in. Rotating accounts automatically is exactly what
@@ -539,6 +543,14 @@ have separate logins. Load `claude.env` in your shells
 ([Terminal, step 4](#4-every-claude-on-the-account-claude-desktop-uses)) and use `claude-relay run`.
 `claude-relay desktop` says, for the Mac and each host, whether a new shell uses Claude Desktop's
 account. A shell opened before 2.6.0 does not check `claude.env` before its prompts: open it again.
+
+**"Claude Code's own login on HOST (`claude /login`) is X, not Y"** — That machine's `claude /login`
+is another account than Claude Desktop's. Shells that load `claude.env` and `claude-relay run` use
+Claude Desktop's account anyway. A `claude` started without a token from claude-relay uses X: a
+cron job, or a shell that does not load `claude.env`. To change it, run `claude /login` on that
+machine and sign in to Y. claude-relay does not change the login itself. The login's refresh token
+changes as it is used, and every `claude` on the machine shares it. `watch` says this once for each
+machine, and again only when the login or Claude Desktop's account changes.
 
 **"Claude can't use thinking from another organization"** — The session was continued in another
 account than the one that wrote its thinking. See **Thinking** under

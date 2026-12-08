@@ -47,7 +47,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "2.6.2"
+__version__ = "2.6.3"
 
 PROG = "claude-relay"
 HOME = Path.home()
@@ -1535,6 +1535,27 @@ def read_cli_account():
     return None
 
 
+def cli_login():
+    """Claude Code's own login on this machine (`claude /login`): [account id, email], or None."""
+    cli = read_cli_account()
+    return [cli[0], cli[2]] if cli else None
+
+
+def login_note(cfg, where, login, account):
+    """(note, short note) when Claude Code's own login `where` ("on this machine", "on HOST") is another
+    account than `account`, the one Claude Desktop uses; None when it is that account or unknown.
+    claude-relay never changes the login: its refresh token rotates, and every `claude` there shares it."""
+    if not (isinstance(login, list) and len(login) == 2 and login[0]) or login[0] == account:
+        return None
+    who = desktop_key(cfg, login[0])
+    if who == login[0] and login[1]:
+        who = login[1]  # not linked: its email says more than its id
+    name = desktop_key(cfg, account)
+    short = f"Claude Code's own login {where} (`claude /login`) is {who}, not {name}"
+    return (f"Note: {short}, the account Claude Desktop uses. A `claude` there that gets no token from {PROG} "
+            f"uses {who}. To change it, run `claude /login` there and sign in to {name}.", short)
+
+
 def resolve_org(cards_root, acct, cli):
     """Pick the organization folder for an account; Claude Desktop creates it on first use."""
     acct_dir = cards_root / acct
@@ -1925,25 +1946,27 @@ def cmd_desktop(args):
 
     if acct:
         cfg = load_config()
-        name, local = desktop_key(cfg, acct), None
+        name = desktop_key(cfg, acct)
         if follows_desktop(cfg) and not args.dry_run:
             write_claude_env(cfg, name)
             linked = find_account(cfg, name) is not None
             if linked:
-                local = terminal_status(cfg, name)
-                say_terminal("on this machine", name, local)
+                say_terminal("on this machine", name, terminal_status(cfg, name))
             else:
                 say(f"Note: Claude Desktop's account {acct} is not linked to a {PROG} account, so `claude` "
                     f"started from a shell uses its own login. Link it: {PROG} accounts link NAME {acct}", "yellow")
             for host in hosts:  # each host points its own claude.env at the account, from its own token store
-                reply, _ = remote_sync(host, {"desktop": name, "terminal": linked})
-                if linked and isinstance(reply, dict):
-                    say_terminal(f"on {host}", name, reply.get("terminal"), reply.get("claude_env"))
-        cli = read_cli_account()
-        if local != "ok" and cli and cli[0] != acct:
-            who = cli[2] or cli[0]
-            say(f"Note: the `claude` command in your terminal is signed in as {who}, not the account Claude "
-                f"Desktop uses. Use `{PROG} run` (or /login in claude) for terminal sessions.", "yellow")
+                reply, _ = remote_sync(host, {"desktop": name, "terminal": linked, "login": True})
+                if isinstance(reply, dict):
+                    if linked:
+                        say_terminal(f"on {host}", name, reply.get("terminal"), reply.get("claude_env"))
+                    note = login_note(cfg, f"on {host}", reply.get("login"), acct)
+                    if note:
+                        say(note[0], "yellow")
+        # Also when shells follow Claude Desktop: a `claude` that gets no token still uses the login.
+        note = login_note(cfg, "on this machine", cli_login(), acct)
+        if note:
+            say(note[0], "yellow")
         history =[h for h in (load_state().get("watch") or {}).get("history") or []
                    if isinstance(h, list) and len(h) == 2]
         foreign = foreign_artifacts(cards.items(), acct, history)
@@ -2076,6 +2099,8 @@ def internal_sync(payload):
     out = scan_transcripts(DEFAULT_PROJECTS, float(p["since"]), p.get("check") or []) if "since" in p else {}
     if p.get("terminal"):
         out["terminal"], out["claude_env"] = terminal_status(cfg, p["desktop"]), home_path(CLAUDE_ENV)
+    if p.get("login"):
+        out["login"] = cli_login()
     if isinstance(p.get("artifacts"), dict):
         a = p["artifacts"]
 
@@ -2313,6 +2338,7 @@ def watch_pass(cfg):
             payload["active"] = active
         if account:
             payload["desktop"] = desktop_key(cfg, account)  # `run` on the host follows it
+            payload["login"] = True
         reply, err = remote_sync(host, payload)
         if reply is None:
             wsay(f"Could not reach {host} ({err}).", "yellow")
@@ -2333,6 +2359,27 @@ def watch_pass(cfg):
     results["local"] = scan_transcripts(DEFAULT_PROJECTS, max(0, (since.get("local") or now) - SCAN_OVERLAP),
                                         check.get("local", []))
     since["local"] = now
+
+    # Claude Code's own login on each machine, said once while it is not Claude Desktop's account. Only
+    # a login read as that account clears it: an unreadable ~/.claude.json or a host not reached keeps it.
+    if account:
+        noted = dict(w.get("login") or {})
+        logins = {host: res.get("login") for host, res in results.items() if host != "local"}
+        logins["local"] = cli_login()
+        for host, login in logins.items():
+            if not (isinstance(login, list) and len(login) == 2 and login[0]):
+                continue
+            if login[0] == account:
+                noted.pop(host, None)
+            elif noted.get(host) != [login[0], account]:
+                note, short = login_note(cfg, "on this machine" if host == "local" else f"on {host}", login, account)
+                wsay(note, "yellow")
+                notify(cfg, "claude-relay", f"{short}. Run `claude /login` there to change it.")
+                noted[host] = [login[0], account]
+        if noted:
+            w["login"] = noted
+        else:
+            w.pop("login", None)
 
     # Sessions still stopped on a limit stay pending; new limit errors add sessions and marks.
     pending = [p for p in pending if p["host"] not in results or p["cli"] in results[p["host"]]["stopped"]]

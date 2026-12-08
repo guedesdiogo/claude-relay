@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.6.2 — 2026-12-07
+
+- A cleaner `artifacts.html`: account tabs with pending counts, the other accounts' emails as copy
+  chips, Pending/All/Shared filters and a search box, status pills, a copy button for each command,
+  light and dark themes. It opens on the first account with pending artifacts.
+- `artifacts email` refuses a value that is not an email address.
+- `service install` no longer fails with "Bootstrap failed: 5: Input/output error" when `watch` was
+  already installed: `launchctl bootout` returns before launchd removes the old agent, so the
+  bootstrap is now tried again for up to 10 seconds.
+
 ## 2.6.1 — 2026-12-07
 
 - The first choice (`*` in `accounts list`) now also follows Claude Desktop when you link its

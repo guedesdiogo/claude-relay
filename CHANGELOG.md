@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.7.0 — 2026-12-10
+
+- After an account switch, `watch` now moves the sessions once every Claude Desktop session on the
+  Mac and on the hosts has ended its turn. Until now it waited until no session had written for
+  60 s. With several sessions working, that silence did not come, and the sessions were not moved.
+  The silence could also come in the middle of a turn: a long tool call, a subagent or a permission
+  prompt writes nothing meanwhile.
+  - A session is in its turn until the transcript says the turn ended: the final reply, the
+    `stop_hook_summary` line Claude Code writes after the Stop hooks, an API error such as a usage
+    limit, or "[Request interrupted by user]". A session that wrote in the last 30 s counts as in
+    its turn too, because a reply can go on after the Stop hooks.
+  - A subagent's writes count as its session's. A turn that has written nothing for 15 min counts as
+    ended, for instance a session that stopped in the middle of one.
+  - Each waiting pass logs how many sessions are in a turn, on which machine, and the first 8
+    characters of their ids.
+  - 30 min after the switch, `watch` moves the sessions anyway. Claude Desktop asks before it quits
+    while sessions run, so `watch` then waits up to 15 min for you to answer Quit, and says so in a
+    notification.
+  - `watch` sends this script to the hosts on each pass, so the hosts need no update.
+
 ## 2.6.4 — 2026-12-08
 
 - With `CLAUDE_CONFIG_DIR` set, claude-relay now reads Claude Code's own login (`claude /login`)

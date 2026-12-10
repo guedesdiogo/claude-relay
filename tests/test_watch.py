@@ -41,12 +41,35 @@ def capacity_entry(at):
 
 def reply_entry(at):
     return {"type": "assistant", "uuid": str(uuid.uuid4()), "timestamp": iso(at), "entrypoint": "claude-desktop",
-            "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]}}
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}],
+                        "stop_reason": "end_turn"}}
 
 
 def user_entry(at):
     return {"type": "user", "uuid": str(uuid.uuid4()), "timestamp": iso(at), "entrypoint": "claude-desktop",
             "cwd": "/Users/x/proj", "message": {"content": "keep going"}}
+
+
+def request_entry(at):
+    """Claude Code 2.1.335 writes one as each request of a turn starts; it has no entrypoint."""
+    return {"type": "api-request", "id": str(uuid.uuid4()), "timestamp": iso(at), "params": {"model": "m"}}
+
+
+def tool_use_entry(at):
+    return {"type": "assistant", "uuid": str(uuid.uuid4()), "timestamp": iso(at), "entrypoint": "claude-desktop",
+            "message": {"role": "assistant", "stop_reason": "tool_use",
+                        "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make"}}]}}
+
+
+def stop_entry(at):
+    """The line Claude Code writes after the Stop hooks, at the end of a turn."""
+    return {"type": "system", "subtype": "stop_hook_summary", "uuid": str(uuid.uuid4()), "timestamp": iso(at),
+            "entrypoint": "claude-desktop", "hookCount": 2, "preventedContinuation": False}
+
+
+def ended_turn(at):
+    """A turn that ended at `at`."""
+    return [user_entry(at - 20), request_entry(at - 19), reply_entry(at - 2), stop_entry(at)]
 
 
 class WatchHome(FakeHome):
@@ -326,7 +349,7 @@ class WatchTests(unittest.TestCase):
         self.h.add_card("acctB", "orgB", "S3", last=1000)  # an older copy from an earlier move
         self.h.add_card("acctB", "orgB", "S2")  # the same copy in both accounts
         r = self.h.watch()  # sees the switch
-        self.assertIn("waiting until no session has written", r.stdout)
+        self.assertIn("waiting for 1 session(s) to end their turn", r.stdout)
         t = time.time()
         resets_a, resets_b = int(t + 3600), int(t + 7200)
         for cli in ("S1", "S3"):
@@ -681,9 +704,119 @@ class WatchTests(unittest.TestCase):
     def test_restore_waits_while_desktop_sessions_write(self):
         r = self.switch_after_limit(quiet=False)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("waiting until no session has written for 60 s", r.stdout)
+        self.assertIn("waiting for 2 session(s) to end their turn before moving the sessions: S1, S3 on this Mac.",
+                      r.stdout)
         self.assertNotIn("osascript", self.desktop_log.read_text() if self.desktop_log.exists() else "")
         self.assertEqual(self.h.cards_of("acctB", "orgB"), [])
+
+    def switched(self):
+        """`watch` knows acctA; then Claude Desktop is signed in to acctB, whose Code tab exists."""
+        self.first_pass()
+        self.h.desktop_login("acctB")
+        (self.h.cards / "acctB" / "orgB").mkdir(parents=True, exist_ok=True)
+
+    def assert_waits(self, r, waiting):
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"waiting for {waiting}", r.stdout)
+        self.assertNotIn("Sessions moved", r.stdout)
+        self.assertEqual(self.h.cards_of("acctB", "orgB"), [])
+
+    def assert_moves(self, r):
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("to end their turn", r.stdout)
+        self.assertIn("Sessions moved to acctB", r.stdout)
+        self.assertEqual(self.h.state()["watch"]["restored"], "acctB")
+
+    def test_a_turn_silent_for_more_than_a_minute_holds_the_move(self):
+        # As on 2026-12-09 13:44: a session waited 84 s on one tool call and wrote nothing meanwhile.
+        self.switched()
+        t = time.time()
+        self.h.transcript("S1", ended_turn(t - 300), age=300)
+        self.h.transcript("S2", [user_entry(t - 100), request_entry(t - 99), tool_use_entry(t - 90)], age=90)
+        r = self.h.watch()
+        self.assert_waits(r, "1 session(s) to end their turn before moving the sessions: S2 on this Mac.")
+        self.assertNotIn("osascript", self.desktop_log.read_text() if self.desktop_log.exists() else "")
+
+    def test_turns_that_ended_do_not_hold_the_move(self):
+        # As on 2026-12-09: sessions working in parallel never left 60 s without a write.
+        self.switched()
+        t = time.time()
+        self.h.transcript("S1", ended_turn(t - 40), age=40)
+        self.h.transcript("S2", ended_turn(t - 600) + [user_entry(t - 45), request_entry(t - 44), reply_entry(t - 36),
+                                                     stop_entry(t - 35)], age=35)
+        self.assert_moves(self.h.watch())
+
+    def test_a_turn_that_just_ended_holds_the_move(self):
+        # A reply can go on right after the Stop hooks: 0.7 to 21 s later in the transcripts of 2026-12.
+        self.switched()
+        self.h.transcript("S1", ended_turn(time.time() - 10), age=10)
+        self.assert_waits(self.h.watch(), "1 session(s) to end their turn")
+
+    def test_lines_after_the_end_of_a_turn_do_not_start_one(self):
+        # A system reminder can follow the Stop hooks without a turn, as on 2026-11-24.
+        self.switched()
+        t = time.time()
+        self.h.transcript("S1", ended_turn(t - 300) + [user_entry(t - 200)], age=200)
+        self.assert_moves(self.h.watch())
+
+    def test_a_turn_the_user_stopped_does_not_hold_the_move(self):
+        self.switched()
+        t = time.time()
+        stopped = {"type": "user", "uuid": str(uuid.uuid4()), "timestamp": iso(t - 60), "entrypoint": "claude-desktop",
+                   "message": {"content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}}
+        self.h.transcript("S1", [user_entry(t - 100), request_entry(t - 99), tool_use_entry(t - 90), stopped], age=60)
+        self.assert_moves(self.h.watch())
+
+    def test_a_session_stopped_on_the_limit_does_not_hold_the_move(self):
+        self.switched()
+        t = time.time()
+        self.h.transcript("S1", [user_entry(t - 100), request_entry(t - 99), limit_entry(t - 95, t + 3600)], age=95)
+        self.assert_moves(self.h.watch())
+
+    def test_a_turn_silent_for_15_minutes_does_not_hold_the_move(self):
+        self.switched()
+        t = time.time() - 15 * 60 - 30
+        self.h.transcript("S1", [user_entry(t - 10), request_entry(t - 9), tool_use_entry(t)], age=time.time() - t)
+        self.assert_moves(self.h.watch())
+
+    def test_a_subagent_at_work_keeps_its_session_in_the_turn(self):
+        # The session's own transcript says nothing while the subagent runs.
+        self.switched()
+        t = time.time()
+        old = t - 20 * 60
+        self.h.transcript("S1", [user_entry(old - 10), request_entry(old - 9), tool_use_entry(old)], age=20 * 60)
+        agent = self.h.projects / "S1" / "subagents" / "agent-a1.jsonl"
+        agent.parent.mkdir(parents=True)
+        agent.write_text(json.dumps(dict(tool_use_entry(t - 100), sessionId="S1", isSidechain=True)) + "\n")
+        os.utime(agent, (t - 100, t - 100))
+        self.assert_waits(self.h.watch(), "1 session(s) to end their turn before moving the sessions: S1 on this Mac.")
+        os.utime(agent, (old, old))  # the subagent is gone too
+        self.assert_moves(self.h.watch())
+
+    def test_a_turn_on_a_host_holds_the_move(self):
+        self.h.relay("remote", "add", "devbox")
+        self.switched()
+        t = time.time()
+        self.h.transcript("R1", [user_entry(t - 100), request_entry(t - 99), tool_use_entry(t - 90)], age=90,
+                          remote=True)
+        self.assert_waits(self.h.watch(), "1 session(s) to end their turn before moving the sessions: R1 on devbox.")
+        self.h.transcript("R1", ended_turn(t - 60), age=60, remote=True)
+        self.assert_moves(self.h.watch())
+
+    def test_moves_anyway_30_minutes_after_the_switch(self):
+        self.switched()
+        t = time.time()
+        self.h.transcript("S2", [user_entry(t - 100), request_entry(t - 99), tool_use_entry(t - 90)], age=90)
+        self.assert_waits(self.h.watch(), "1 session(s) to end their turn")
+        st = self.h.state()
+        st["watch"]["history"][-1][0] -= 30 * 60 + 1  # `watch` saw the switch 30 min ago
+        self.h.write_state(st)
+        r = self.h.watch()
+        self.assertIn("1 session(s) still in a turn after 30 min (S2 on this Mac): moving the sessions anyway. "
+                      "Claude Desktop asks before it stops them.", r.stdout)
+        self.assertIn("if it asks about running sessions, answer Quit (waiting up to 15 min)", r.stdout)
+        self.assertEqual(sorted(c["cliSessionId"] for c in self.h.cards_of("acctB", "orgB")), ["S1", "S2", "S3"])
+        self.assertEqual(self.h.state()["watch"]["restored"], "acctB")
 
     def test_old_transcripts_rewritten_by_a_sync_do_not_hold_the_move(self):
         # As on 2026-12-01: Claude Desktop re-synced subagent transcripts from an SSH host, so their
@@ -703,13 +836,13 @@ class WatchTests(unittest.TestCase):
         rewrite()
         self.h.transcript("S3", [user_entry(t), reply_entry(t)], age=1)  # a session still writing
         r = self.h.watch()
-        self.assertIn("waiting until no session has written", r.stdout)
+        self.assertIn("to end their turn", r.stdout)
         quiet = time.time() - 120
         os.utime(self.h.projects / "S3.jsonl", (quiet, quiet))
         rewrite()
         r = self.h.watch()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn("waiting until no session has written", r.stdout)
+        self.assertNotIn("to end their turn", r.stdout)
         self.assertIn("Sessions moved to acctB", r.stdout)
         self.assertEqual(self.h.state()["watch"]["restored"], "acctB")
 

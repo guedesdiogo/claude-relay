@@ -795,11 +795,21 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(data["ProgramArguments"][-1], "watch")
         self.assertTrue(data["KeepAlive"])
         self.assertTrue(data["StandardOutPath"].endswith("watch.log"))
+        self.assertNotIn("CLAUDE_CONFIG_DIR", data["EnvironmentVariables"])
         self.assertIn(f"bootstrap gui/{os.getuid()} {self.plist}", self.log.read_text())
         r = self.h.relay("service", "uninstall")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(self.plist.exists())
         self.assertIn(f"bootout gui/{os.getuid()}/io.github.guedesdiogo.claude-relay", self.log.read_text())
+
+    def test_install_keeps_claude_config_dir(self):
+        """launchd gives `watch` only the environment in the plist, and `watch` reads Claude Code's login
+        from $CLAUDE_CONFIG_DIR/.claude.json when that is set."""
+        self.h.config_dir = self.h.root / "claude-config"
+        r = self.h.relay("service", "install")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = plistlib.loads(self.plist.read_bytes())
+        self.assertEqual(data["EnvironmentVariables"]["CLAUDE_CONFIG_DIR"], str(self.h.config_dir))
 
     def test_install_waits_for_the_old_agent_to_go(self):
         """launchd removes the old agent after bootout returns; until then bootstrap fails with error 5."""

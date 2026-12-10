@@ -28,6 +28,7 @@ class FakeHome:
         self.bin = self.root / "fakebin"
         self.bin.mkdir()
         self.shell = "/bin/sh"  # `$SHELL -c` reads no startup file, so shells do not load claude.env
+        self.config_dir = None  # CLAUDE_CONFIG_DIR, Claude Code's config folder; unset by default
 
     def shells_load_claude_env(self, home=None):
         """Shells like zsh, which reads ~/.zshenv in every shell, and a ~/.zshenv in `home` that loads
@@ -126,6 +127,8 @@ class FakeHome:
         for k in ("XDG_CONFIG_HOME", "CLAUDE_RELAY_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
                   "CLAUDE_RELAY_DESKTOP"):
             env.pop(k, None)
+        if self.config_dir:
+            env["CLAUDE_CONFIG_DIR"] = str(self.config_dir)
         return env
 
     def relay(self, *args, path=None):
@@ -558,6 +561,39 @@ class DesktopTests(unittest.TestCase):
         r = self.h.run("--existing-cards-only")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("Claude Code's own login", r.stdout)
+
+    def use_config_dir(self):
+        """CLAUDE_CONFIG_DIR set: Claude Code 2.1.312 then keeps its login in $CLAUDE_CONFIG_DIR/.claude.json
+        and does not read ~/.claude.json."""
+        self.h.config_dir = self.h.root / "claude-config"
+        self.h.config_dir.mkdir()
+        self.h.desktop_login("acctB")
+        (self.h.cards / "acctB" / "orgB").mkdir(parents=True)
+
+    def test_login_note_reads_claude_config_dir(self):
+        self.use_config_dir()
+        self.h.login("acctB", "orgB")  # a ~/.claude.json Claude Code no longer reads
+        self.h.login("acctA", "orgA", home=self.h.config_dir)
+        r = self.h.run("--existing-cards-only")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Claude Code's own login on this machine (`claude /login`) is cli@example.com, not acctB",
+                      r.stdout)
+
+    def test_no_login_note_from_a_home_file_claude_config_dir_replaces(self):
+        self.use_config_dir()
+        self.h.login("acctA", "orgA")
+        self.h.login("acctB", "orgB", home=self.h.config_dir)
+        r = self.h.run("--existing-cards-only")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Claude Code's own login", r.stdout)
+
+    def test_account_from_claude_config_dir_without_desktop(self):
+        self.h.config_dir = self.h.root / "claude-config"
+        self.h.config_dir.mkdir()
+        self.h.login("acctA", "orgA", home=self.h.config_dir)
+        r = self.h.run("--list")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("acctA/orgA: 1 card(s)  <- logged in", r.stdout)
 
     def test_shells_use_the_desktop_account(self):
         self.h.login("acctA", "orgA")  # the `claude` login is another account; the shells' token wins over it

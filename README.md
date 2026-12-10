@@ -550,7 +550,11 @@ Claude Desktop's account anyway. A `claude` started without a token from claude-
 cron job, or a shell that does not load `claude.env`. To change it, run `claude /login` on that
 machine and sign in to Y. claude-relay does not change the login itself. The login's refresh token
 changes as it is used, and every `claude` on the machine shares it. `watch` says this once for each
-machine, and again only when the login or Claude Desktop's account changes.
+machine, and again only when the login or Claude Desktop's account changes. claude-relay reads the
+login where Claude Code keeps it: `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json` when
+`CLAUDE_CONFIG_DIR` is set. `service install` gives `watch` the `CLAUDE_CONFIG_DIR` of the shell
+that runs it: after you set or change it, run `service install` again. On a host, `watch` sees it
+only if a non-interactive SSH command gets it there (for zsh, `~/.zshenv`).
 
 **"Claude can't use thinking from another organization"** — The session was continued in another
 account than the one that wrote its thinking. See **Thinking** under

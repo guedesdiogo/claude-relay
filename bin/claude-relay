@@ -47,7 +47,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "2.6.4"
+__version__ = "2.7.0"
 
 PROG = "claude-relay"
 HOME = Path.home()
@@ -1390,7 +1390,9 @@ def quit_desktop(timeout=30):
     if inside:
         say(f"Warning: this command is running inside Claude Desktop (PID {inside}). Quitting the app "
             "will most likely stop it before it copies anything. Run it from Terminal.app instead.", "yellow")
-    say("Quitting Claude Desktop...", "cyan")
+    say("Quitting Claude Desktop..." if timeout <= 60 else
+        f"Quitting Claude Desktop; if it asks about running sessions, answer Quit (waiting up to "
+        f"{timeout // 60} min)...", "cyan")
     try:
         subprocess.run(["osascript", "-e", f'quit app "{APP_NAME}"'], capture_output=True, text=True, timeout=15)
     except Exception:
@@ -1782,7 +1784,7 @@ def cmd_desktop(args):
 
     try:
         if args.quit:
-            if not quit_desktop():
+            if not quit_desktop(args.quit_timeout):
                 say("Claude Desktop did not quit in time. Quit it with Cmd+Q and run again.", "yellow")
                 return 1
         elif not args.ignore_running and not args.dest_root and not args.dry_run:
@@ -2013,7 +2015,10 @@ def cmd_desktop(args):
 # `claude-relay watch`: notice usage limits on this Mac and the SSH hosts, and follow account switches
 # ---------------------------------------------------------------------------
 WATCH_INTERVAL = 30   # seconds between passes
-QUIET_SECONDS = 60    # move the sessions only once no Desktop session has written for this long
+TURN_SETTLE = 30      # a session that wrote this recently may still be in its turn, even after its end
+TURN_IDLE = 15 * 60   # a turn silent for this long is no longer running (Bash stops a command at 10 min)
+MOVE_WAIT_CAP = 30 * 60  # after the switch, wait this long for the turns to end, then move anyway
+QUIT_WAIT = 15 * 60   # time to answer Claude Desktop's question about running sessions, past the cap
 SCAN_OVERLAP = 60     # re-read this far before the previous pass; entries are de-duplicated by uuid
 RESTORE_RETRY = 300   # wait this long after a failed move before trying again
 RESTORE_ATTEMPTS = 3  # then stop asking Claude Desktop to quit, and say how to do it by hand
@@ -2034,23 +2039,72 @@ def started_by_subprocess(path):
             and any(isinstance(s, dict) and s.get("via") == "subprocess" for s in first.get("sessions") or []))
 
 
-def scan_transcripts(projects_root, since, check=()):
+def turn_mark(entry):
+    """"end" for a transcript line that ends a turn, "turn" for one written while a turn runs, else None.
+    Claude Code (2.1.335) writes an api-request line as each request of a turn starts, and an assistant
+    line per reply block whose stop_reason is tool_use until the last one. Then it runs the Stop hooks
+    and writes system/stop_hook_summary. A turn the user stops ends on "[Request interrupted by user".
+    Other user lines, such as a system reminder, can come after the end without starting a turn."""
+    kind = entry.get("type")
+    if kind == "api-request":
+        return "turn"
+    if kind == "assistant":
+        msg = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+        if entry.get("isApiErrorMessage") or msg.get("stop_reason") in ("end_turn", "stop_sequence", "refusal"):
+            return "end"
+        return "turn"
+    if kind == "system" and entry.get("subtype") in ("stop_hook_summary", "local_command"):
+        return "end"
+    if kind == "user":
+        content = (entry.get("message") or {}).get("content") if isinstance(entry.get("message"), dict) else None
+        texts = [content] if isinstance(content, str) else \
+            [b.get("text") or "" for b in content or [] if isinstance(b, dict) and b.get("type") == "text"]
+        if any(t.startswith("[Request interrupted by user") for t in texts):
+            return "end"
+    return None
+
+
+def in_turn(entries, active, now):
+    """True while a Claude Desktop session may still be in a turn: its last turn line is not an end
+    and it was active less than TURN_IDLE ago, or it was active less than TURN_SETTLE ago. A reply can go
+    on after stop_hook_summary (0.7 to 21 s later in the transcripts of December 2026)."""
+    if now - active < TURN_SETTLE:
+        return True
+    mark = next((m for m in map(turn_mark, reversed(entries)) if m), None)
+    return mark == "turn" and now - active < TURN_IDLE
+
+
+def scan_transcripts(projects_root, since, check=(), turns=False):
     """What `watch` needs from one machine's transcripts:
     - events: usage-limit errors in Claude Desktop sessions written since `since`, leaving out a
       `claude` another session started as a subprocess, whose limit is another account's;
-    - latest_write: when a Claude Desktop session last wrote (among transcripts changed since `since`),
-      counting a file's change only as far as its newest entry is as recent;
-    - stopped: the `check` sessions whose last turn still ends on a usage-limit error."""
+    - stopped: the `check` sessions whose last turn still ends on a usage-limit error;
+    - busy, with `turns`: the Claude Desktop sessions that may still be in a turn (in_turn). A turn can
+      be silent for minutes, so this reads every transcript active in the last TURN_IDLE, not only
+      those changed since `since`. A session is active when its newest entry is, as far as the file
+      changed as recently: Claude Desktop rewrites its local copies of an SSH host's transcripts as it
+      syncs them, so a file can change now while its newest entry is days old. Its subagents write
+      their own transcripts meanwhile, which count too."""
     check = set(check)
-    events, stopped, latest = [], [], 0.0
+    now = time.time()
+    events, stopped, busy = [], [], []
     paths = projects_root.glob("*/*.jsonl") if projects_root.is_dir() else []
+    agents = {}
+    if turns:
+        for path in projects_root.glob("*/*/subagents/*.jsonl") if projects_root.is_dir() else []:
+            try:
+                agents[path.parent.parent] = max(agents.get(path.parent.parent, 0), path.stat().st_mtime)
+            except OSError:
+                continue
     for path in paths:
         cli = path.stem
         try:
             mtime = path.stat().st_mtime
         except OSError:
             continue
-        if mtime < since and cli not in check:
+        agent = agents.get(path.with_suffix(""), 0)
+        recent = turns and not cli.startswith("agent-") and max(mtime, agent) >= now - TURN_IDLE
+        if mtime < since and cli not in check and not recent:
             continue
         entries = transcript_entries(path, 400000)
         child = started_by_subprocess(path)
@@ -2058,15 +2112,13 @@ def scan_transcripts(projects_root, since, check=()):
             last = next((o for o in reversed(entries) if o.get("type") == "assistant"), None)
             if last is not None and limit_from_entry(last):
                 stopped.append(cli)
-        if mtime < since:
-            continue
-        if next((o.get("entrypoint") for o in reversed(entries) if o.get("entrypoint")), None) == "claude-desktop":
-            # Claude Desktop rewrites the local copies of an SSH host's transcripts as it syncs them, so
-            # a file can change now while its newest entry is days old.
+        if recent and not child and \
+                next((o.get("entrypoint") for o in reversed(entries) if o.get("entrypoint")), None) == "claude-desktop":
             newest = max((to_epoch_ms(o.get("timestamp"), 0) / 1000 for o in entries), default=0)
-            latest = max(latest, min(mtime, newest))
-        if child:
-            continue  # its writes are the session's activity, but its limits are not Claude Desktop's
+            if in_turn(entries, max(min(mtime, newest), agent), now):
+                busy.append(cli)
+        if mtime < since or child:
+            continue  # a child's limits are not Claude Desktop's; its parent's turn covers its own
         for o in entries:
             if o.get("entrypoint") != "claude-desktop":
                 continue
@@ -2075,7 +2127,7 @@ def scan_transcripts(projects_root, since, check=()):
             if limit and ts >= since:
                 events.append({"uuid": o.get("uuid") or f"{cli}@{ts}", "cli": cli, "ts": ts,
                                "until": limit[0], "window": limit[1], "session": o.get("sessionId")})
-    return {"events": events, "latest_write": latest, "stopped": stopped}
+    return {"events": events, "stopped": stopped, "busy": busy}
 
 
 def internal_sync(payload):
@@ -2097,7 +2149,8 @@ def internal_sync(payload):
     st = update_state(upd)
     if p.get("desktop"):
         write_claude_env(cfg, p["desktop"])  # `claude` started from a shell here follows Claude Desktop too
-    out = scan_transcripts(DEFAULT_PROJECTS, float(p["since"]), p.get("check") or []) if "since" in p else {}
+    out = scan_transcripts(DEFAULT_PROJECTS, float(p["since"]), p.get("check") or [], bool(p.get("turns"))) \
+        if "since" in p else {}
     if p.get("terminal"):
         out["terminal"], out["claude_env"] = terminal_status(cfg, p["desktop"]), home_path(CLAUDE_ENV)
     if p.get("login"):
@@ -2321,6 +2374,9 @@ def watch_pass(cfg):
     check = {}
     for p in pending:
         check.setdefault(p["host"], []).append(p["cli"])
+    restored = w.get("restored")
+    due = bool(account) and restored not in (None, account) and w.get("gave_up") != account \
+        and now >= (w.get("retry_at") or 0)  # a move: only then the sessions' turns are read
 
     try:  # the index must never stop the limits below
         arts = save_artifacts(lambda d: d.update(items=scan_artifacts(cfg, DEFAULT_CARDS, history, d["items"])))
@@ -2340,6 +2396,8 @@ def watch_pass(cfg):
         if account:
             payload["desktop"] = desktop_key(cfg, account)  # `run` on the host follows it
             payload["login"] = True
+        if due:
+            payload["turns"] = True
         reply, err = remote_sync(host, payload)
         if reply is None:
             wsay(f"Could not reach {host} ({err}).", "yellow")
@@ -2358,7 +2416,7 @@ def watch_pass(cfg):
                 wsay(f"Could not save {host}'s artifact marks: {e!r}", "yellow")
         merge_marks(merged, reply)
     results["local"] = scan_transcripts(DEFAULT_PROJECTS, max(0, (since.get("local") or now) - SCAN_OVERLAP),
-                                        check.get("local", []))
+                                        check.get("local", []), due)
     since["local"] = now
 
     # Claude Code's own login on each machine, said once while it is not Claude Desktop's account. Only
@@ -2424,31 +2482,44 @@ def watch_pass(cfg):
             if host != "local":
                 remote_sync(host, merged)
 
-    # Claude Desktop is signed in to another account: move the sessions once it is quiet.
-    restored = w.get("restored")
+    # Claude Desktop is signed in to another account: move the sessions once every turn has ended.
     if account and restored is None:
         w["restored"] = account  # first pass: nothing to move
-    elif account and account != restored and w.get("gave_up") != account and now >= (w.get("retry_at") or 0):
+    elif due:
         name = desktop_key(cfg, account)
         org = resolve_org(DEFAULT_CARDS, account, read_cli_account())
-        latest = max(r.get("latest_write") or 0 for r in results.values())
+        busy = {host: r["busy"] for host, r in results.items() if r.get("busy")}
+        count = sum(len(clis) for clis in busy.values())
+        where = "; ".join(f"{', '.join(sorted(cli[:8] for cli in clis))} on {'this Mac' if host == 'local' else host}"
+                          for host, clis in busy.items())
+        late = now - history[-1][0] >= MOVE_WAIT_CAP  # history ends on the switch to `account`
         if not org:
             wsay(f"Claude Desktop is signed in to {name}, which has no session folder yet. Open the Code tab "
                  "in Claude Desktop.", "yellow")
         elif unreachable:  # its sessions may still be writing
             wsay(f"Claude Desktop is signed in to {name}; waiting to reach {', '.join(unreachable)} before "
                  "moving the sessions.", "yellow")
-        elif now - latest < QUIET_SECONDS:
-            wsay(f"Claude Desktop is signed in to {name}; waiting until no session has written for "
-                 f"{QUIET_SECONDS} s to move the sessions.", "cyan")
+        elif busy and not late:
+            wsay(f"Claude Desktop is signed in to {name}; waiting for {count} session(s) to end their turn "
+                 f"before moving the sessions: {where}.", "cyan")
             if w.get("waiting_for") != account:
                 w["waiting_for"] = account
                 notify(cfg, "claude-relay", f"Claude Desktop is signed in to {name}. Sessions move as soon as "
-                                            "none has written for a minute.")
+                                            f"every session has ended its turn, at most {MOVE_WAIT_CAP // 60} min "
+                                            "after the switch.")
         else:
-            wsay(f"Claude Desktop is signed in to {name}: moving the sessions.", "white")
+            args = build_parser().parse_args(["desktop", "--quit", "--existing-cards-only"])
+            if busy:  # Claude Desktop asks before it quits while sessions run: give time to answer
+                args.quit_timeout = QUIT_WAIT
+                wsay(f"Claude Desktop is signed in to {name}; {count} session(s) still in a turn after "
+                     f"{MOVE_WAIT_CAP // 60} min ({where}): moving the sessions anyway. Claude Desktop asks before "
+                     "it stops them.", "yellow")
+                notify(cfg, "claude-relay", f"{count} session(s) still in a turn after {MOVE_WAIT_CAP // 60} min. "
+                                            f"To move the sessions to {name}, answer Quit when Claude Desktop asks.")
+            else:
+                wsay(f"Claude Desktop is signed in to {name}: moving the sessions.", "white")
             try:
-                rc = cmd_desktop(build_parser().parse_args(["desktop", "--quit", "--existing-cards-only"]))
+                rc = cmd_desktop(args)
             except Exception as e:
                 wsay(f"Moving the sessions failed: {e!r}", "red")
                 rc = 1
@@ -2988,6 +3059,7 @@ def build_parser():
                    help="only move sessions created in the Desktop Code tab (skip CLI / VS Code sessions)")
     d.add_argument("--quit", action="store_true", help="quit Claude Desktop first")
     d.add_argument("--reopen", action="store_true", help="reopen Claude Desktop when done")
+    d.set_defaults(quit_timeout=30)  # seconds --quit waits; `watch` waits QUIT_WAIT past MOVE_WAIT_CAP
     d.add_argument("--remote", action="append", metavar="HOST",
                    help="SSH host whose Claude Desktop helpers to restart (default: `remote` list)")
     d.add_argument("--no-remotes", action="store_true", help="do not restart helpers on SSH hosts")

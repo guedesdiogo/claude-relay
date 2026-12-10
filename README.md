@@ -270,11 +270,15 @@ owns it.
    that marks the account again.
 3. It sends a notification: *"work hit its weekly limit until Thu 22 Oct 17:00. Sign Claude Desktop
    in to home."*
-4. When Claude Desktop is signed in to another account and no session has written for a minute, it
-   quits the app, moves the sessions, restarts the helpers on your hosts and reopens the app. If the
-   app opens again before the move is done, `watch` counts the move as failed and tries again 5
-   minutes later: once no session has written for a minute, it quits the app again and finishes.
-   Leave the app closed until it reopens, or the retry quits it under you.
+4. When Claude Desktop is signed in to another account and every session on the Mac and on your
+   hosts has ended its turn, it quits the app, moves the sessions, restarts the helpers on your hosts
+   and reopens the app. A session that wrote in the last 30 s still counts as in its turn, and so
+   does a session whose subagent is working. A turn that has written nothing for 15 min counts as
+   ended. If sessions are still in a turn 30 min after the switch, `watch` moves them anyway:
+   Claude Desktop asks before it quits while sessions run, and `watch` waits up to 15 min for you to
+   answer Quit. If the app opens again before the move is done, `watch` counts the move as failed
+   and tries again 5 minutes later, with the same wait for the turns. Leave the app closed until it
+   reopens, or the retry quits it under you.
 5. It resumes the sessions that stopped on the limit. Before reopening the app, it lists them in
    `~/.config/claude-relay/resume.json` and registers a one-time Claude Desktop scheduled task,
    already due, so the app runs it as it opens. The task sends each session `resume_prompt`, 10 at a

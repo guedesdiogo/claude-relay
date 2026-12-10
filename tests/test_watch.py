@@ -759,6 +759,14 @@ class WatchTests(unittest.TestCase):
         self.h.transcript("S1", ended_turn(t - 300) + [user_entry(t - 200)], age=200)
         self.assert_moves(self.h.watch())
 
+    def test_a_turn_the_user_stopped_does_not_hold_the_move(self):
+        self.switched()
+        t = time.time()
+        stopped = {"type": "user", "uuid": str(uuid.uuid4()), "timestamp": iso(t - 60), "entrypoint": "claude-desktop",
+                   "message": {"content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}}
+        self.h.transcript("S1", [user_entry(t - 100), request_entry(t - 99), tool_use_entry(t - 90), stopped], age=60)
+        self.assert_moves(self.h.watch())
+
     def test_a_session_stopped_on_the_limit_does_not_hold_the_move(self):
         self.switched()
         t = time.time()

@@ -2053,7 +2053,7 @@ def turn_mark(entry):
         if entry.get("isApiErrorMessage") or msg.get("stop_reason") in ("end_turn", "stop_sequence", "refusal"):
             return "end"
         return "turn"
-    if kind == "system" and entry.get("subtype") in ("stop_hook_summary", "local_command"):
+    if kind == "system" and entry.get("subtype") == "stop_hook_summary":
         return "end"
     if kind == "user":
         content = (entry.get("message") or {}).get("content") if isinstance(entry.get("message"), dict) else None

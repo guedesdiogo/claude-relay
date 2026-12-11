@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.7.1 — 2026-12-11
+
+- `artifacts.html`: the copy button next to each pending artifact now copies its link alone, ready to
+  paste where it is shared. The command that marks it shared is still shown next to it, and a click
+  on it selects the whole command.
+- `artifacts.html`: the "Share with" card has an "All" button that copies the other accounts'
+  emails at once, comma-separated, to share with every account in one go. It shows when there are
+  two emails or more.
+
 ## 2.7.0 — 2026-12-10
 
 - After an account switch, `watch` now moves the sessions once every Claude Desktop session on the

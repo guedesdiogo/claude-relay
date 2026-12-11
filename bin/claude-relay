@@ -47,7 +47,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "2.7.0"
+__version__ = "2.7.1"
 
 PROG = "claude-relay"
 HOME = Path.home()
@@ -2678,8 +2678,8 @@ def artifacts_html(data):
             is_shared = url in shared
             cmd = shared_command(url)
             action = ('<span class="done">✓ shared</span>' if is_shared else
-                      f'<div class="cmd"><code>{esc(cmd)}</code>'
-                      f'<button class="copy icon" data-copy="{esc(cmd)}" title="Copy command">⧉</button></div>')
+                      f'<div class="cmd"><button class="copy link" data-copy="{esc(url)}" title="Copy link">'
+                      f'Copy link</button><code class="select" title="Marks it shared">{esc(cmd)}</code></div>')
             search = esc(f'{i["title"]} {i["session"]} {url}'.lower())
             rows.append(
                 f'<li class="item{" is-shared" if is_shared else ""}" data-state="{"shared" if is_shared else "pending"}" '
@@ -2687,8 +2687,11 @@ def artifacts_html(data):
                 f'{esc(i["title"])}</a><div class="meta">{esc(i["session"])} · {date}</div></div>'
                 f'<span class="pill {"ok" if is_shared else "warn"}">{"shared" if is_shared else "pending"}</span>'
                 f'{action}</li>')
+        every = ", ".join(e for _, e in others)
         chips = "".join(f'<button class="chip copy" data-copy="{esc(e)}" title="Copy {esc(e)}"><b>{esc(a)}</b>'
-                        f'<span>{esc(e)}</span><i>⧉</i></button>' for a, e in others) or \
+                        f'<span>{esc(e)}</span><i>⧉</i></button>' for a, e in others) + \
+            (f'<button class="chip copy all" data-copy="{esc(every)}" title="Copy {esc(every)}"><b>All</b>'
+             f'<span>{len(others)} emails, comma-separated</span><i>⧉</i></button>' if len(others) > 1 else "") or \
             (f'<p class="hint">No emails yet. Add them with <code>{PROG} artifacts email &lt;account&gt; '
              '&lt;address&gt;</code>.</p>')
         bulk = (f'<button class="primary open-all" data-urls="{esc(json.dumps(pending))}">Open {len(pending)} '
@@ -2739,7 +2742,7 @@ h2{{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut
 .chip{{font:inherit;display:flex;align-items:center;gap:8px;background:var(--code);border:1px solid transparent;
 border-radius:8px;padding:6px 10px;color:var(--fg);cursor:pointer}}
 .chip:hover{{border-color:var(--line)}}.chip b{{font-weight:600}}.chip span{{color:var(--muted)}}
-.chip i{{font-style:normal;color:var(--muted)}}
+.chip i{{font-style:normal;color:var(--muted)}}.chip.all{{border-color:var(--accent)}}
 .bulk{{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:16px;padding-top:16px;
 border-top:1px solid var(--line)}}
 .primary{{font:inherit;font-weight:600;background:var(--accent);color:var(--accent-fg);border:0;border-radius:8px;
@@ -2749,6 +2752,9 @@ code{{font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(-
 padding:4px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
 .icon{{font:inherit;background:transparent;border:1px solid var(--line);border-radius:6px;color:var(--muted);
 cursor:pointer;width:28px;height:26px}}.icon:hover{{color:var(--fg)}}
+.link{{font:inherit;font-weight:600;background:var(--accent);color:var(--accent-fg);border:0;border-radius:6px;
+padding:3px 10px;cursor:pointer;white-space:nowrap}}.link:hover{{filter:brightness(1.05)}}
+code.select{{user-select:all;-webkit-user-select:all;cursor:text}}
 .toolbar{{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px}}
 .seg{{display:flex;background:var(--code);border-radius:8px;padding:3px}}
 .seg button{{font:inherit;background:transparent;border:0;border-radius:6px;padding:4px 12px;color:var(--muted);
@@ -2775,7 +2781,8 @@ background:var(--fg);color:var(--bg);padding:8px 14px;border-radius:8px;transiti
 @media (max-width:720px){{.item{{grid-template-columns:1fr auto}}.item .cmd,.item .done{{grid-column:1/-1}}}}
 </style></head><body><div class="wrap">
 <header><div><h1>Artifacts</h1><p class="sub">claude.ai keeps each artifact in the account that published it.
-Share the pending ones with the other accounts, then mark them shared with the command next to each.</p></div>
+Copy each pending link and share it with the other accounts' emails ("All" copies them at once), then mark it
+shared with the command next to it: a click selects the whole command.</p></div>
 <div class="stat"><b>{total_pending}</b><span>pending of {len(items)}</span></div></header>
 {body}
 <footer>Updated {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC by {esc(PROG)} {__version__}. "Open pending" opens one

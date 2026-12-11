@@ -41,6 +41,9 @@ class ArtifactsTests(unittest.TestCase):
         self.assertEqual(sorted(data["items"]), ["https://claude.ai/artifact/one", "https://claude.ai/artifact/two"])
         self.assertEqual(data["items"]["https://claude.ai/artifact/one"]["owner"], "genesis")
         self.assertIn("claude-relay artifacts shared https://claude.ai/artifact/one", page)
+        # The row's copy button copies the link alone; the command is shown next to it.
+        self.assertIn('data-copy="https://claude.ai/artifact/one"', page)
+        self.assertNotIn('data-copy="claude-relay artifacts shared https://claude.ai/artifact/one"', page)
         self.assertNotIn("artifact/old", page)  # before watch's history: owner unknown
         # The session is deleted, and the artifact leaves the index.
         (self.h.cards / "acctA" / "orgA" / "deleted_S2").write_text("")
@@ -62,7 +65,13 @@ class ArtifactsTests(unittest.TestCase):
         self.assertNotIn("artifact/one", out)
         page = self.files()[1]
         self.assertIn("great@example.com", page)
+        self.assertNotIn("chip copy all", page)  # one email: nothing more to copy at once
         self.assertIn("Open 1 pending", page)
+        self.assertEqual(self.h.relay("artifacts", "email", "usebyia", "usebyia@example.com").returncode, 0)
+        self.assertEqual(self.h.relay("artifacts", "email", "genesis", "genesis@example.com").returncode, 0)
+        page = self.files()[1]
+        # genesis's tab: every other account's email, comma-separated, in one button; not genesis's own.
+        self.assertIn('data-copy="great@example.com, usebyia@example.com"', page)
         self.assertEqual(self.h.relay("artifacts", "shared", "--all", "genesis").returncode, 0)
         self.assertIn("No artifact is pending.", self.h.relay("artifacts").stdout)
         self.assertNotEqual(self.h.relay("artifacts", "shared", "https://claude.ai/artifact/nope").returncode, 0)

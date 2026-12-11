@@ -373,8 +373,9 @@ with the other accounts on claude.ai by hand. `watch` keeps the list for you:
   are left out) and gives each one the account Claude Desktop was signed in to when it was last
   updated. Artifacts from before `watch` started have no known owner and are not listed.
 - It writes `~/.config/claude-relay/artifacts.html`: one tab per owning account with each artifact's
-  link, title, date and state (pending or shared), the other accounts' emails with copy buttons, an
-  "open all pending" button and, next to each pending artifact, the command that marks it shared.
+  link, title, date and state (pending or shared), the other accounts' emails with copy buttons (and
+  an "All" button that copies them comma-separated), an "open all pending" button and, next to each
+  pending artifact, a button that copies its link and the command that marks it shared.
 - `watch` sends the list to each `remote` host, which writes the same page; marks made on a host come
   back to the Mac on the next pass. `artifacts shared` on a host needs 2.5.0 there
   (`claude-relay remote install <host>`).

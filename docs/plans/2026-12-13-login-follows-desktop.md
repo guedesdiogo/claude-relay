@@ -51,7 +51,7 @@ By the owner, on 2026-12-13:
   connectors, profile); the token has only inference.
 - An `oauthAccount` of another account is removed from `.claude.json`.
 
-## Plan
+## Implementation plan
 
 1. `sync_cli_login(cfg, name)`, with `name` the claude-relay name of Claude Desktop's account. It
    runs only with `follow_desktop` on, with `name` linked to a Claude Desktop account

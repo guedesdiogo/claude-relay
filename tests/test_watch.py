@@ -12,7 +12,7 @@ import unittest
 import uuid
 from pathlib import Path
 
-from test_desktop import NOT_AN_ANCESTOR, FakeHome
+from test_desktop import NOT_AN_ANCESTOR, FakeHome, live_login, token_login
 from test_relay import CLI, load_module
 
 relay = load_module()
@@ -449,13 +449,14 @@ class WatchTests(unittest.TestCase):
         self.h.desktop_login("acctG")
         (self.h.cards / "acctG" / "orgG").mkdir(parents=True)
         self.h.relay_on_host("accounts", "link", "great", "acctG")
+        self.h.relay_on_host("config", "follow_desktop", "false")  # the host does not switch its login
         self.h.login("acctA", "orgA", home=self.h.remote)
         r = self.h.run("--existing-cards-only")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("Claude Code's own login on devbox (`claude /login`) is cli@example.com, not great, the "
                       "account Claude Desktop uses. A `claude` there that gets no token from claude-relay uses "
                       "cli@example.com. To change it, run `claude /login` there and sign in to great.", r.stdout)
-        self.assertNotIn("login on this machine", r.stdout)  # no login here
+        self.assertIn("Claude Code's own login on this machine now uses great.", r.stdout)
         self.h.login("acctG", "orgG", home=self.h.remote)  # `claude /login` there
         self.assertNotIn("Claude Code's own login", self.h.run("--existing-cards-only").stdout)
 
@@ -463,6 +464,7 @@ class WatchTests(unittest.TestCase):
         self.h.relay("remote", "add", "devbox")
         self.h.add_account("work", TOKEN_G, "acctA")
         self.h.relay("accounts", "link", "home", "acctB")
+        self.h.relay("config", "follow_desktop", "false")  # 2.6.3's note: no login is switched
         self.h.login("acctA", "orgA", home=self.h.remote)
         note = "Claude Code's own login on devbox (`claude /login`) is work, not home"
         self.first_pass()  # Claude Desktop is on acctA, the host's login
@@ -479,6 +481,86 @@ class WatchTests(unittest.TestCase):
         self.assertNotIn("login", self.h.state()["watch"])
         self.h.login("acctA", "orgA", home=self.h.remote)  # back on the other account
         self.assertIn(note, self.h.watch().stdout)
+
+    # Claude Code's own login follows Claude Desktop (claude-relay 2.8.0).
+    def host_sync(self, payload):
+        r = self.h.relay_on_host("_sync", json.dumps(payload))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn(TOKEN_G, r.stdout + r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def add_token_on_host(self, name):
+        token_file = self.h.root / f"token-{name}-host"
+        token_file.write_text(TOKEN_G + "\n")
+        self.assertEqual(self.h.relay_on_host("accounts", "add", name, "--token-file", str(token_file)).returncode, 0)
+
+    def test_sync_switches_the_hosts_login_with_its_own_token(self):
+        self.add_token_on_host("great")
+        self.h.login("acctA", "orgA", home=self.h.remote)
+        self.h.write_credentials(live_login(), home=self.h.remote)  # a live login of another account
+        reply = self.host_sync({"desktop": "great", "desktop_account": "acctG"})
+        self.assertEqual(reply["login_switch"], ["written", ""])
+        self.assertEqual(self.h.credentials(self.h.remote), token_login(TOKEN_G))
+        self.assertNotIn("oauthAccount", json.loads((self.h.remote / ".claude.json").read_text()))
+        self.assertIsNone(self.h.credentials())  # this machine's login is not the host's
+
+    def test_sync_from_an_older_mac_leaves_a_live_login(self):
+        self.add_token_on_host("great")
+        self.h.login("acctA", "orgA", home=self.h.remote)
+        path = self.h.write_credentials(live_login(), home=self.h.remote)
+        before = path.read_text()
+        self.assertEqual(self.host_sync({"desktop": "great"})["login_switch"], ["ok", ""])  # no account id
+        self.assertEqual(path.read_text(), before)
+
+    def test_sync_says_when_the_host_cannot_switch(self):
+        self.add_token_on_host("other")
+        self.assertEqual(self.host_sync({"desktop": "great", "desktop_account": "acctG"})["login_switch"],
+                         ["no-token", ""])  # other accounts here, but not great
+        self.h.relay_on_host("config", "follow_desktop", "false")
+        self.assertIsNone(self.host_sync({"desktop": "great", "desktop_account": "acctG"})["login_switch"])
+        self.h.relay_on_host("accounts", "remove", "other")  # no accounts: the terminal is not claude-relay's
+        self.h.relay_on_host("config", "follow_desktop", "true")
+        self.assertIsNone(self.host_sync({"desktop": "great", "desktop_account": "acctG"})["login_switch"])
+        self.assertIsNone(self.h.credentials(self.h.remote))
+
+    def test_watch_switches_the_login_here_and_says_it_once(self):
+        self.h.add_account("work", TOKEN_G, "acctA")
+        self.h.login("acctB", "orgB")
+        self.h.write_credentials(live_login())  # a /login of another account
+        r = self.first_pass()
+        self.assertIn("Claude Code's own login on this machine now uses work.", r.stdout)
+        self.assertNotIn("(`claude /login`) is", r.stdout)
+        self.assertEqual(self.h.credentials(), token_login(TOKEN_G))
+        self.assertEqual(self.h.state()["watch"]["login"], {"local": ["written", "work"]})
+        r = self.h.watch()
+        self.assertNotIn("Claude Code's own login", r.stdout)  # the next pass is quiet
+        self.assertEqual(self.h.state()["watch"]["login"], {"local": ["written", "work"]})
+
+    def test_watch_says_once_that_a_host_has_no_token_then_switches_it(self):
+        self.h.relay("remote", "add", "devbox")
+        self.h.add_account("work", TOKEN_G, "acctA")
+        self.h.relay_on_host("accounts", "link", "work", "acctA")  # names only, as `remote install`
+        no_token = "Claude Code's own login on devbox is not work's: this machine has no token for work."
+        self.assertIn(no_token, self.first_pass().stdout)
+        self.assertEqual(self.h.state()["watch"]["login"]["devbox"], ["no-token", "work"])
+        self.assertNotIn(no_token, self.h.watch().stdout)  # said once
+        self.add_token_on_host("work")
+        r = self.h.watch()
+        self.assertIn("Claude Code's own login on devbox now uses work.", r.stdout)
+        self.assertEqual(self.h.state()["watch"]["login"]["devbox"], ["written", "work"])
+        self.assertEqual(self.h.credentials(self.h.remote), {"claudeAiOauth": {"accessToken": TOKEN_G,
+                                                                              "scopes": ["user:inference"]}})
+        self.assertNotIn(TOKEN_G, self.ssh_log.read_text())
+
+    def test_an_entry_from_before_the_switch_is_replaced(self):
+        self.h.add_account("work", TOKEN_G, "acctA")
+        self.first_pass()
+        st = self.h.state()
+        st["watch"]["login"] = {"local": ["acctB", "acctA"]}  # what 2.7.x kept for a login of another account
+        self.h.write_state(st)
+        self.h.write_credentials({"claudeAiOauth": {"accessToken": "a", "refreshToken": ""}})
+        self.h.watch()
+        self.assertEqual(self.h.state()["watch"]["login"], {"local": ["written", "work"]})
 
     def test_each_pass_points_shells_at_the_desktop_account(self):
         self.h.relay("remote", "add", "devbox")

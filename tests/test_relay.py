@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI = ROOT / "bin" / "claude-relay"
@@ -37,7 +38,7 @@ class Env:
 
     def env(self, **extra):
         env = dict(os.environ, HOME=str(self.root), NO_COLOR="1", CLAUDE_RELAY_TOKEN_STORE="file",
-                   CLAUDE_RELAY_NO_NOTIFY="1", CLAUDE_RELAY_CLAUDE_BIN=str(FAKE), FAKE_LOG=str(self.log),
+                   CLAUDE_RELAY_LOGIN_STORE="file", CLAUDE_RELAY_NO_NOTIFY="1", CLAUDE_RELAY_CLAUDE_BIN=str(FAKE), FAKE_LOG=str(self.log),
                    FAKE_WAIT="20")
         # A shell that loads claude.env exports these two; the tests start from no token.
         for k in ("XDG_CONFIG_HOME", "CLAUDE_RELAY_HOME", "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY",
@@ -407,6 +408,84 @@ class RunTests(unittest.TestCase):
             self.assertIn("accounts add", r.stderr)
         finally:
             e.cleanup()
+
+
+TOKEN_MISSING, TOKEN_GET = relay.token_missing, relay.token_get
+
+
+class LoginSwitchInProcessTests(unittest.TestCase):
+    """sync_cli_login's races and timeouts, with the module's paths in a temporary folder."""
+    TOKEN = "sk-ant-oat01-" + "t" * 95
+    CFG = {"accounts": [{"name": "work", "store": "file", "desktop_account": "acctB"}]}
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="relay-login-"))
+        self.creds = self.root / ".claude" / ".credentials.json"
+        self.creds.parent.mkdir()
+        patches = [mock.patch.object(relay, "RELAY_HOME", self.root / "relay"),
+                   mock.patch.object(relay, "LOCK_FILE", self.root / "relay" / ".lock"),
+                   mock.patch.object(relay, "CLAUDE_DIR", self.creds.parent),
+                   mock.patch.object(relay, "CLI_CREDENTIALS", self.creds),
+                   mock.patch.object(relay, "CLAUDE_JSON", self.root / ".claude.json"),
+                   mock.patch.object(relay, "token_missing", lambda name, store, timeout=None: False),
+                   mock.patch.object(relay, "token_get", lambda name, store, timeout=None: self.TOKEN),
+                   mock.patch.dict(os.environ, CLAUDE_RELAY_LOGIN_STORE="file")]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+
+    def expired(self, n):
+        return {"claudeAiOauth": {"accessToken": f"a{n}", "refreshToken": ""}, "mcpOAuth": {"n": n}}
+
+    def changing_store(self, times):
+        """read_cli_store, with a `claude` writing the file right after each of the first `times` reads."""
+        real, calls = relay.read_cli_store, []
+
+        def read(store):
+            out = real(store)
+            calls.append(1)
+            if len(calls) <= times:
+                self.creds.write_text(json.dumps(self.expired(len(calls))))
+            return out
+        return mock.patch.object(relay, "read_cli_store", read)
+
+    def test_a_file_written_meanwhile_is_read_again(self):
+        self.creds.write_text(json.dumps(self.expired(0)))
+        with self.changing_store(1):
+            self.assertEqual(relay.sync_cli_login(self.CFG, "work", "acctB"), ["written", ""])
+        data = json.loads(self.creds.read_text())
+        self.assertEqual(data["claudeAiOauth"]["accessToken"], self.TOKEN)
+        self.assertEqual(data["mcpOAuth"], {"n": 1})  # from what the other writer left
+
+        self.creds.write_text(json.dumps(self.expired(0)))
+        with self.changing_store(2):
+            self.assertEqual(relay.sync_cli_login(self.CFG, "work", "acctB"),
+                             ["failed", "the file kept changing"])
+        self.assertEqual(json.loads(self.creds.read_text()), self.expired(2))
+
+    def test_a_keychain_that_does_not_answer(self):
+        def run(*args, **kwargs):
+            self.assertEqual(kwargs.get("timeout"), 10)
+            raise subprocess.TimeoutExpired(args[0], 10)
+        with mock.patch.dict(os.environ, CLAUDE_RELAY_LOGIN_STORE="keychain"), \
+                mock.patch.object(relay.subprocess, "run", run):
+            self.assertEqual(relay.sync_cli_login(self.CFG, "work", "acctB"), ["failed", "the Keychain did not answer"])
+            # The token helpers themselves (setUp replaced them): a timeout is neither a missing token nor one.
+            self.assertFalse(TOKEN_MISSING("work", "keychain", timeout=10))
+            self.assertIsNone(TOKEN_GET("work", "keychain", timeout=10))
+
+    def test_a_live_login_of_an_unknown_account_stays(self):
+        live = {"claudeAiOauth": {"accessToken": "a", "refreshToken": "r"}}
+        self.creds.write_text(json.dumps(live))
+        self.assertEqual(relay.sync_cli_login(self.CFG, "work", None), ["ok", ""])
+        self.assertEqual(json.loads(self.creds.read_text()), live)
+
+    def test_it_never_raises(self):
+        def boom(store):
+            raise RuntimeError("x")
+        with mock.patch.object(relay, "read_cli_store", boom):
+            self.assertEqual(relay.sync_cli_login(self.CFG, "work", "acctB"), ["failed", "RuntimeError"])
 
 
 if __name__ == "__main__":

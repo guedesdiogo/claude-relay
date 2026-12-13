@@ -1,6 +1,8 @@
 """End-to-end tests for `claude-relay desktop`: run the real CLI against a fake HOME directory."""
+import hashlib
 import json
 import os
+import pwd
 import shutil
 import stat
 import subprocess
@@ -16,6 +18,44 @@ CARDS_REL = Path("Library") / "Application Support" / "Claude" / "claude-code-se
 NOT_AN_ANCESTOR = 9999999  # above pid_max on macOS and Linux, so never a real process
 TOKEN_W = "sk-ant-oat01-" + "w" * 95  # 108 characters, like a token from `claude setup-token`
 TOKEN_H = "sk-ant-oat01-" + "h" * 95
+# Claude Code's Keychain item, as Claude Code 2.1.312 writes and reads it, kept in keychain.json. Each call's
+# arguments go to security.log, one JSON list per line: what `ps` would show. A number in security-exit
+# makes every call exit with it; security-hex makes find-generic-password print the item in hex.
+FAKE_SECURITY = """#!{python}
+import json, shlex, sys
+from pathlib import Path
+root = Path({root!r})
+items_file = root / "keychain.json"
+with open(root / "security.log", "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+if (root / "security-exit").exists():
+    sys.exit(int((root / "security-exit").read_text()))
+items = json.loads(items_file.read_text()) if items_file.exists() else {{}}
+
+
+def opt(args, flag):
+    return args[args.index(flag) + 1] if flag in args else None
+
+
+def run(args):
+    key = "%s|%s" % (opt(args, "-s"), opt(args, "-a"))
+    if args[:1] == ["find-generic-password"]:
+        if key not in items:
+            return 44
+        value = items[key]
+        print(value.encode().hex() if (root / "security-hex").exists() else value)
+        return 0
+    if args[:1] == ["add-generic-password"] and "-U" in args:
+        items[key] = bytes.fromhex(opt(args, "-X")).decode()
+        items_file.write_text(json.dumps(items))
+        return 0
+    return 1
+
+
+if sys.argv[1:] == ["-i"]:
+    sys.exit(max([run(shlex.split(line)) for line in sys.stdin if line.strip()] or [0]))
+sys.exit(run(sys.argv[1:]))
+"""
 
 
 class FakeHome:
@@ -29,6 +69,7 @@ class FakeHome:
         self.bin.mkdir()
         self.shell = "/bin/sh"  # `$SHELL -c` reads no startup file, so shells do not load claude.env
         self.config_dir = None  # CLAUDE_CONFIG_DIR, Claude Code's config folder; unset by default
+        self.extra_env = {}  # set or, with None, removed last
 
     def shells_load_claude_env(self, home=None):
         """Shells like zsh, which reads ~/.zshenv in every shell, and a ~/.zshenv in `home` that loads
@@ -122,14 +163,43 @@ class FakeHome:
 
     def env(self, path=None):
         env = dict(os.environ, HOME=str(self.root), NO_COLOR="1", CLAUDE_RELAY_TOKEN_STORE="file",
-                   CLAUDE_RELAY_NO_NOTIFY="1", SHELL=self.shell,
+                   CLAUDE_RELAY_LOGIN_STORE="file", CLAUDE_RELAY_NO_NOTIFY="1", SHELL=self.shell,
                    PATH=path or f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}")
         for k in ("XDG_CONFIG_HOME", "CLAUDE_RELAY_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
                   "CLAUDE_RELAY_DESKTOP"):
             env.pop(k, None)
         if self.config_dir:
             env["CLAUDE_CONFIG_DIR"] = str(self.config_dir)
+        for k, v in self.extra_env.items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
         return env
+
+    def fake_security(self):
+        """Claude Code's login in a fake Keychain (FAKE_SECURITY); returns the log of `security` calls."""
+        script = self.bin / "security"
+        script.write_text(FAKE_SECURITY.format(python=sys.executable, root=str(self.root)))
+        script.chmod(script.stat().st_mode | stat.S_IEXEC)
+        self.extra_env["CLAUDE_RELAY_LOGIN_STORE"] = "keychain"
+        return self.root / "security.log"
+
+    def keychain(self):
+        path = self.root / "keychain.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def credentials(self, home=None):
+        """Claude Code's credentials file under `home` (default: this machine's ~/.claude), as an object."""
+        path = (home or self.root) / ".claude" / ".credentials.json"
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def write_credentials(self, data, home=None):
+        path = (home or self.root) / ".claude" / ".credentials.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data if isinstance(data, str) else json.dumps(data))
+        path.chmod(0o600)
+        return path
 
     def relay(self, *args, path=None):
         return subprocess.run([sys.executable, str(CLI), *args], capture_output=True, text=True,
@@ -604,9 +674,9 @@ class DesktopTests(unittest.TestCase):
         r = self.h.run("--existing-cards-only")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("`claude` started from a shell on this machine uses work, like Claude Desktop.", r.stdout)
-        # A `claude` that gets no token, outside these shells, still uses the login: say so.
-        self.assertIn("Claude Code's own login on this machine (`claude /login`) is cli@example.com, not work, "
-                      "the account Claude Desktop uses.", r.stdout)
+        # A `claude` that gets no token, outside these shells, uses the login: it now has work's token too.
+        self.assertIn("Claude Code's own login on this machine now uses work.", r.stdout)
+        self.assertNotIn("(`claude /login`) is cli@example.com", r.stdout)
         env_file = self.h.claude_env()
         self.assertEqual(stat.S_IMODE(env_file.stat().st_mode), 0o600)
         self.assertIn("uses work, the account Claude Desktop uses", env_file.read_text())
@@ -930,6 +1000,264 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("now `claude-relay desktop`", r.stderr)
         self.assertIn("acctA/orgA: 1 card(s)  <- logged in", r.stdout)
+
+
+NOW_USES = "Claude Code's own login on this machine now uses work."
+MCP = {"srv|abc": {"accessToken": "mcp-access", "refreshToken": "mcp-refresh"}}
+
+
+def live_login(refresh="r-old"):
+    """A `claude /login`, with what Claude Code keeps beside it."""
+    oauth = {"accessToken": "a-old", "expiresAt": 1, "scopes": ["user:inference", "user:profile"],
+             "subscriptionType": "max"}
+    if refresh is not None:
+        oauth["refreshToken"] = refresh
+    return {"claudeAiOauth": oauth, "mcpOAuth": MCP, "organizationUuid": "orgA", "trustedDeviceToken": "dev"}
+
+
+def token_login(token):
+    return {"mcpOAuth": MCP, "claudeAiOauth": {"accessToken": token, "scopes": ["user:inference"]}}
+
+
+class LoginSwitchTests(unittest.TestCase):
+    """Claude Code's own login follows Claude Desktop (claude-relay 2.8.0)."""
+
+    def setUp(self):
+        self.h = FakeHome()
+        self.h.add_account("work", TOKEN_W, "acctB")
+        self.h.desktop_login("acctB")
+        (self.h.cards / "acctB" / "orgB").mkdir(parents=True)
+
+    def tearDown(self):
+        self.h.cleanup()
+
+    def run_desktop(self, *args):
+        r = self.h.run("--existing-cards-only", *args)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn(TOKEN_W, r.stdout + r.stderr)
+        return r
+
+    def test_an_expired_login_becomes_the_token(self):
+        self.h.login("acctA", "orgA")  # .claude.json still names the old account
+        claude_json = self.h.root / ".claude.json"
+        claude_json.chmod(0o644)
+        self.h.write_credentials(live_login(refresh=""))  # what an expired login looks like
+        r = self.run_desktop()
+        self.assertIn(NOW_USES, r.stdout)
+        self.assertNotIn("(`claude /login`) is", r.stdout)  # 2.6.3's note is for when nothing switches
+        self.assertEqual(self.h.credentials(), token_login(TOKEN_W))  # sign-out keys gone, mcpOAuth kept
+        creds = self.h.root / ".claude" / ".credentials.json"
+        self.assertEqual(stat.S_IMODE(creds.stat().st_mode), 0o600)
+        cj = json.loads(claude_json.read_text())
+        self.assertNotIn("oauthAccount", cj)
+        self.assertEqual(cj["numStartups"], 3)
+        self.assertEqual(stat.S_IMODE(claude_json.stat().st_mode), 0o644)
+        self.assertEqual(list(self.h.root.glob(".*.tmp")) + list(creds.parent.glob(".*.tmp")), [])
+
+    def test_a_machine_without_a_login_gets_one(self):
+        r = self.run_desktop()
+        self.assertIn(NOW_USES, r.stdout)
+        self.assertEqual(self.h.credentials(), {"claudeAiOauth": {"accessToken": TOKEN_W,
+                                                                  "scopes": ["user:inference"]}})
+
+    def test_a_live_login_of_the_desktop_account_stays(self):
+        self.h.login("acctB", "orgB")
+        path = self.h.write_credentials(live_login())
+        before = path.read_text()
+        r = self.run_desktop()
+        self.assertNotIn("Claude Code's own login", r.stdout)
+        self.assertEqual(path.read_text(), before)
+
+    def test_other_logins_are_replaced(self):
+        cases = {"empty refresh token": (live_login(refresh=""), "acctB"),
+                 "no refresh token": (live_login(refresh=None), "acctB"),
+                 "live login of another account": (live_login(), "acctA"),
+                 "another account's token": (token_login(TOKEN_H), "acctA")}
+        for case, (data, cached) in cases.items():
+            with self.subTest(case):
+                self.h.login(cached, "org")
+                self.h.write_credentials(data)
+                self.assertIn(NOW_USES, self.run_desktop().stdout)
+                self.assertEqual(self.h.credentials(), token_login(TOKEN_W))
+
+    def test_a_live_login_whose_account_cannot_be_told_stays(self):
+        claude_json = self.h.root / ".claude.json"
+        cases = {"no .claude.json": None,
+                 "not JSON": '{"oauthAccount": {"accountUuid": "acctA"',
+                 "no oauthAccount": '{"numStartups": 3}'}
+        for case, text in cases.items():
+            with self.subTest(case):
+                if text is None:
+                    claude_json.unlink(missing_ok=True)
+                else:
+                    claude_json.write_text(text)
+                path = self.h.write_credentials(live_login())
+                before = path.read_text()
+                self.assertNotIn("Claude Code's own login", self.run_desktop().stdout)
+                self.assertEqual(path.read_text(), before)
+
+    def test_oauth_account_of_another_account_goes_under_claude_codes_lock(self):
+        self.h.write_credentials(token_login(TOKEN_W))
+        self.h.login("acctB", "orgB")
+        self.run_desktop()
+        self.assertIn("oauthAccount", json.loads((self.h.root / ".claude.json").read_text()))  # its own: kept
+
+        self.h.login("acctA", "orgA")
+        lock = self.h.root / ".claude.json.lock"
+        lock.mkdir()  # a running `claude` is saving it
+        before = (self.h.root / ".claude.json").read_text()
+        self.assertNotIn("Claude Code's own login", self.run_desktop().stdout)
+        self.assertEqual((self.h.root / ".claude.json").read_text(), before)
+        self.assertTrue(lock.is_dir())  # never removed by claude-relay
+
+        lock.rmdir()
+        self.run_desktop()
+        self.assertNotIn("oauthAccount", json.loads((self.h.root / ".claude.json").read_text()))
+        self.assertFalse(lock.exists())
+
+    def test_no_token_here(self):
+        (self.h.root / ".config" / "claude-relay" / "tokens" / "work").unlink()
+        path = self.h.write_credentials(live_login(refresh=""))
+        before = path.read_text()
+        r = self.run_desktop()
+        self.assertIn("Claude Code's own login on this machine is not work's: this machine has no token for "
+                      "work. Run `claude-relay accounts add work` there.", r.stdout)
+        self.assertEqual(path.read_text(), before)
+
+    def test_follow_desktop_off_or_not_linked_leaves_the_login(self):
+        self.h.login("acctA", "orgA")
+        path = self.h.write_credentials(live_login(refresh=""))
+        before = path.read_text()
+        self.assertEqual(self.h.relay("config", "follow_desktop", "false").returncode, 0)
+        r = self.run_desktop()
+        self.assertIn("Claude Code's own login on this machine (`claude /login`) is cli@example.com, not work",
+                      r.stdout)
+        self.assertEqual(path.read_text(), before)
+
+        self.assertEqual(self.h.relay("config", "follow_desktop", "true").returncode, 0)
+        self.h.desktop_login("acctC")  # an account no claude-relay account is linked to
+        (self.h.cards / "acctC" / "orgC").mkdir(parents=True)
+        self.assertNotIn("now uses", self.run_desktop().stdout)
+        self.assertEqual(path.read_text(), before)
+
+    def test_a_store_that_cannot_be_read_or_written_is_left_as_it_was(self):
+        path = self.h.write_credentials("not json")
+        r = self.run_desktop()
+        self.assertIn("Could not switch Claude Code's own login on this machine to work (its credentials are not "
+                      "JSON). Run `claude /login` there and sign in to work.", r.stdout)
+        self.assertEqual(path.read_text(), "not json")
+
+        if os.geteuid() == 0:
+            self.skipTest("root writes a read-only folder")
+        path.unlink()
+        path.parent.chmod(0o500)
+        try:
+            r = self.run_desktop()
+        finally:
+            path.parent.chmod(0o700)
+        self.assertIn("Could not switch Claude Code's own login on this machine to work (could not write "
+                      "~/.claude/.credentials.json: Permission denied)", r.stdout)
+        self.assertFalse(path.exists())
+
+    def test_a_second_run_writes_nothing(self):
+        self.run_desktop()
+        path = self.h.root / ".claude" / ".credentials.json"
+        before = path.stat()
+        r = self.run_desktop()
+        self.assertNotIn("Claude Code's own login", r.stdout)
+        self.assertEqual((path.stat().st_ino, path.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+
+    def test_dry_run_switches_nothing_and_says_nothing(self):
+        self.h.login("acctA", "orgA")
+        r = self.run_desktop("--dry-run")
+        self.assertNotIn("Claude Code's own login", r.stdout)
+        self.assertIsNone(self.h.credentials())
+
+    def test_claude_config_dir_holds_the_file(self):
+        for raw in ("claude-config", "claude-config/"):
+            with self.subTest(raw):
+                folder = self.h.root / "claude-config"
+                shutil.rmtree(folder, ignore_errors=True)
+                self.h.extra_env["CLAUDE_CONFIG_DIR"] = str(self.h.root) + "/" + raw
+                self.assertIn(NOW_USES, self.run_desktop().stdout)
+                self.assertEqual(json.loads((folder / ".credentials.json").read_text()),
+                                 {"claudeAiOauth": {"accessToken": TOKEN_W, "scopes": ["user:inference"]}})
+                self.assertIsNone(self.h.credentials())
+
+    # The Keychain, with a fake `security`.
+    def item(self, service="Claude Code-credentials", user="tester"):
+        value = self.h.keychain().get(f"{service}|{user}")
+        return json.loads(value) if value else None
+
+    def put_item(self, data, service="Claude Code-credentials", user="tester"):
+        items = self.h.keychain()
+        items[f"{service}|{user}"] = json.dumps(data)
+        (self.h.root / "keychain.json").write_text(json.dumps(items))
+
+    def calls(self, log):
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def test_keychain_item_is_written_on_stdin(self):
+        log = self.h.fake_security()
+        self.h.extra_env["USER"] = "tester"
+        r = self.run_desktop()
+        self.assertIn(NOW_USES, r.stdout)
+        self.assertEqual(self.item(), {"claudeAiOauth": {"accessToken": TOKEN_W, "scopes": ["user:inference"]}})
+        calls = self.calls(log)
+        self.assertEqual(calls, [["find-generic-password", "-a", "tester", "-w", "-s", "Claude Code-credentials"],
+                                 ["-i"],
+                                 ["find-generic-password", "-a", "tester", "-w", "-s", "Claude Code-credentials"]])
+        self.assertNotIn(TOKEN_W.encode().hex(), log.read_text())
+        self.assertIsNone(self.h.credentials())  # not the file: Claude Code reads the Keychain on macOS
+
+        log.unlink()
+        self.run_desktop()
+        self.assertEqual(len(self.calls(log)), 1)  # one read a run once it is the token
+
+    def test_a_large_keychain_item_goes_as_arguments(self):
+        log = self.h.fake_security()
+        self.h.extra_env["USER"] = "tester"
+        big = live_login(refresh="")
+        big["mcpOAuth"] = {f"srv{i}": {"accessToken": "x" * 100} for i in range(20)}
+        self.put_item(big)
+        self.assertIn(NOW_USES, self.run_desktop().stdout)
+        self.assertEqual(self.item()["claudeAiOauth"]["accessToken"], TOKEN_W)
+        self.assertEqual(self.item()["mcpOAuth"], big["mcpOAuth"])
+        writes = [c for c in self.calls(log) if c[0] != "find-generic-password"]
+        self.assertEqual(writes[0][:7], ["add-generic-password", "-U", "-a", "tester", "-s",
+                                         "Claude Code-credentials", "-X"])
+
+    def test_keychain_errors_and_hex(self):
+        self.h.fake_security()
+        self.h.extra_env["USER"] = "tester"
+        (self.h.root / "security-exit").write_text("36")  # a locked Keychain
+        r = self.run_desktop()
+        self.assertIn("Could not switch Claude Code's own login on this machine to work (reading the Keychain "
+                      "failed: security exited 36)", r.stdout)
+        (self.h.root / "security-exit").unlink()
+        self.assertIsNone(self.item())
+
+        self.put_item(live_login(refresh=""))
+        (self.h.root / "security-hex").write_text("")
+        self.assertIn(NOW_USES, self.run_desktop().stdout)
+        self.assertEqual(self.item(), token_login(TOKEN_W))
+
+    def test_keychain_item_name_follows_claude_code(self):
+        log = self.h.fake_security()
+        folder = str(self.h.root / "claude-config")
+        for raw in (folder, folder + "/"):
+            with self.subTest(raw):
+                self.h.extra_env.update(CLAUDE_CONFIG_DIR=raw, USER="tester")
+                self.run_desktop()
+                service = "Claude Code-credentials-" + hashlib.sha256(raw.encode()).hexdigest()[:8]
+                self.assertIsNotNone(self.item(service=service))
+        self.h.extra_env.pop("CLAUDE_CONFIG_DIR")
+        for user, expected in ((None, pwd.getpwuid(os.getuid()).pw_name), ("has space", "claude-code-user")):
+            with self.subTest(user=user):
+                self.h.extra_env["USER"] = user
+                log.unlink(missing_ok=True)
+                self.run_desktop()
+                self.assertEqual(self.calls(log)[0][2], expected)
 
 
 if __name__ == "__main__":

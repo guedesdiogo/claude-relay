@@ -31,6 +31,7 @@ format was worked out by observation and may change in any update.
 """
 import argparse
 import getpass
+import hashlib
 import html
 import json
 import os
@@ -43,11 +44,12 @@ import signal
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "2.7.1"
+__version__ = "2.8.0"
 
 PROG = "claude-relay"
 HOME = Path.home()
@@ -58,6 +60,10 @@ DEFAULT_PROJECTS = HOME / ".claude" / "projects"
 DEFAULT_CARDS = HOME / "Library" / "Application Support" / "Claude" / "claude-code-sessions"
 # Claude Code's login (`oauthAccount`); with CLAUDE_CONFIG_DIR set, Claude Code keeps it there (seen in 2.1.312)
 CLAUDE_JSON = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME) / ".claude.json"
+# Claude Code's config folder; on Linux its login is CLI_CREDENTIALS there. The Keychain item's name hashes the raw text.
+CLAUDE_CONFIG_RAW = os.environ.get("CLAUDE_CONFIG_DIR") or ""
+CLAUDE_DIR = Path(CLAUDE_CONFIG_RAW) if CLAUDE_CONFIG_RAW else HOME / ".claude"
+CLI_CREDENTIALS = CLAUDE_DIR / ".credentials.json"
 APP_NAME = "Claude"
 DESKTOP_CONFIG_FILES = ("config.json", "claude_desktop_config.json")
 
@@ -230,10 +236,13 @@ def token_set(name, token, store):
         os.chmod(path, 0o600)
 
 
-def token_get(name, store):
+def token_get(name, store, timeout=None):
     if store == "keychain":
-        r = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name, "-w"],
-                           capture_output=True, text=True)
+        try:
+            r = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name, "-w"],
+                               capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
         return r.stdout.strip() if r.returncode == 0 else None
     path = TOKENS_DIR / name
     try:
@@ -242,12 +251,15 @@ def token_get(name, store):
         return None
 
 
-def token_missing(name, store):
+def token_missing(name, store, timeout=None):
     """Whether this machine has no token for `name`, as the store says. A locked Keychain or another
     error is not a missing token: claude.env would otherwise flip, and open shells reload it in vain."""
     if store == "keychain":
-        r = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name],
-                           capture_output=True, text=True)
+        try:
+            r = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name],
+                               capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return False
         return r.returncode == 44  # errSecItemNotFound; without -w the password is not read
     return token_get(name, store) is None
 
@@ -1547,7 +1559,7 @@ def cli_login():
 def login_note(cfg, where, login, account):
     """(note, short note) when Claude Code's own login `where` ("on this machine", "on HOST") is another
     account than `account`, the one Claude Desktop uses; None when it is that account or unknown.
-    claude-relay never changes the login: its refresh token rotates, and every `claude` there shares it."""
+    Given when claude-relay does not switch the login there (`follow_desktop` off, or no switch reported)."""
     if not (isinstance(login, list) and len(login) == 2 and login[0]) or login[0] == account:
         return None
     who = desktop_key(cfg, login[0])
@@ -1557,6 +1569,271 @@ def login_note(cfg, where, login, account):
     short = f"Claude Code's own login {where} (`claude /login`) is {who}, not {name}"
     return (f"Note: {short}, the account Claude Desktop uses. A `claude` there that gets no token from {PROG} "
             f"uses {who}. To change it, run `claude /login` there and sign in to {name}.", short)
+
+
+# ---------------------------------------------------------------------------
+# Claude Code's own login follows Claude Desktop (docs/plans/2026-12-13-login-follows-desktop.md)
+# ---------------------------------------------------------------------------
+# What Claude Code 2.1.312 removes from its credentials store when it signs out.
+SIGN_OUT_KEYS = ("claudeAiOauth", "organizationUuid", "trustedDeviceToken", "trustedDeviceEnrolledAfterRefusalAtMs",
+                 "enterpriseGateway", "designOauth", "cloudSessionsOauth")
+SECURITY_TIMEOUT = 10
+SECURITY_STDIN_MAX = 4032  # the longest command Claude Code sends to `security -i`; above it, it uses arguments
+LOGIN_RESULTS = ("written", "ok", "no-token", "failed")
+
+
+class LoginStoreError(Exception):
+    """A credentials store that cannot be read or written. The message never holds `security`'s output."""
+
+
+def login_store():
+    """Where Claude Code keeps its login here: the Keychain on macOS, else CLI_CREDENTIALS."""
+    forced = os.environ.get("CLAUDE_RELAY_LOGIN_STORE")
+    if forced in ("keychain", "file"):
+        return forced
+    return "keychain" if IS_MAC and shutil.which("security") else "file"
+
+
+def cli_keychain_item():
+    """(service, account) of the Keychain item holding Claude Code's login, named as Claude Code names it."""
+    service = "Claude Code-credentials"
+    if CLAUDE_CONFIG_RAW:
+        raw = unicodedata.normalize("NFC", CLAUDE_CONFIG_RAW).encode("utf-8")
+        service += "-" + hashlib.sha256(raw).hexdigest()[:8]
+    user = os.environ.get("USER")
+    if not user:
+        try:
+            user = pwd.getpwuid(os.getuid()).pw_name
+        except KeyError:
+            user = ""
+    if not re.match(r"^[a-zA-Z0-9._-]+$", user):
+        user = "claude-code-user"
+    return service, user
+
+
+def replace_file(path, text, mode):
+    """Write `text` to `path` (a link's target) through a temporary file that has `mode` before any byte is
+    written, then move it into place, so no reader sees half a file or a looser mode."""
+    path = Path(os.path.realpath(path))
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        os.fchmod(fd, mode)  # the umask may have narrowed it
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def read_cli_store(store):
+    """(data, raw): Claude Code's credentials store as a dict, {} when there is none, and the file's text
+    (None without a file; "" for the Keychain). Raises LoginStoreError."""
+    if store == "keychain":
+        service, user = cli_keychain_item()
+        try:
+            r = subprocess.run(["security", "find-generic-password", "-a", user, "-w", "-s", service],
+                               capture_output=True, text=True, timeout=SECURITY_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise LoginStoreError("the Keychain did not answer")
+        if r.returncode == 44:  # errSecItemNotFound
+            return {}, ""
+        if r.returncode != 0:
+            raise LoginStoreError(f"reading the Keychain failed: security exited {r.returncode}")
+        text = r.stdout.strip()
+        if not text.startswith("{") and len(text) % 2 == 0 and re.fullmatch(r"[0-9a-fA-F]+", text):
+            try:
+                text = bytes.fromhex(text).decode("utf-8")
+            except UnicodeDecodeError:
+                raise LoginStoreError("its credentials are not JSON")
+        raw = ""
+    else:
+        try:
+            raw = CLI_CREDENTIALS.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}, None
+        except (OSError, UnicodeDecodeError) as e:
+            raise LoginStoreError(f"could not read {home_path(CLI_CREDENTIALS)}: {getattr(e, 'strerror', None) or e}")
+        text = raw
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise LoginStoreError("its credentials are not JSON")
+    if not isinstance(data, dict):
+        raise LoginStoreError("its credentials are not a JSON object")
+    return data, raw
+
+
+def write_cli_store(store, data):
+    """Replace Claude Code's credentials store with `data`, as Claude Code writes it. Raises LoginStoreError."""
+    text = json.dumps(data, separators=(",", ":"))
+    if store == "keychain":
+        service, user = cli_keychain_item()
+        hexed = text.encode("utf-8").hex()
+        cmd = f'add-generic-password -U -a "{user}" -s "{service}" -X "{hexed}"\n'
+        try:
+            if len(cmd) <= SECURITY_STDIN_MAX:  # on stdin: the item never shows up in `ps`
+                r = subprocess.run(["security", "-i"], input=cmd, capture_output=True, text=True,
+                                   timeout=SECURITY_TIMEOUT)
+            else:  # as Claude Code does with an item this large (the owner's decision of 2026-12-13)
+                r = subprocess.run(["security", "add-generic-password", "-U", "-a", user, "-s", service, "-X", hexed],
+                                   capture_output=True, text=True, timeout=SECURITY_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise LoginStoreError("the Keychain did not answer")
+        if r.returncode != 0 or "error" in (r.stderr or "").lower():
+            raise LoginStoreError(f"writing the Keychain failed: security exited {r.returncode}")
+        return
+    try:
+        CLAUDE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        replace_file(CLI_CREDENTIALS, text, 0o600)
+    except OSError as e:
+        raise LoginStoreError(f"could not write {home_path(CLI_CREDENTIALS)}: {e.strerror or e}")
+
+
+def is_token_login(data, token):
+    oa = data.get("claudeAiOauth")
+    return isinstance(oa, dict) and oa.get("accessToken") == token
+
+
+def is_live_login(data):
+    """A `claude /login` that has a refresh token. claude-relay does not test that it still works."""
+    oa = data.get("claudeAiOauth")
+    return isinstance(oa, dict) and isinstance(oa.get("refreshToken"), str) and oa["refreshToken"] != ""
+
+
+def cached_cli_account():
+    """`oauthAccount.accountUuid` of .claude.json, read only when the file loads as a JSON object."""
+    cj = load_json(CLAUDE_JSON)
+    oa = cj.get("oauthAccount") if isinstance(cj, dict) else None
+    acc = oa.get("accountUuid") if isinstance(oa, dict) else None
+    return acc if isinstance(acc, str) and acc else None
+
+
+def drop_foreign_oauth_account(account):
+    """Remove .claude.json's `oauthAccount` when it names another account than `account`, so Claude Code
+    stops naming the old account. Under Claude Code's own lock; when the lock is taken, the next call does it.
+    A lock claude-relay did not make is never removed: Claude Code's lock library clears a stale one."""
+    if cached_cli_account() in (None, account):
+        return
+    path = Path(os.path.realpath(CLAUDE_JSON))
+    lock = path.with_name(path.name + ".lock")
+    try:
+        os.mkdir(lock)
+    except OSError:
+        return
+    try:
+        cj = load_json(path)
+        oa = cj.get("oauthAccount") if isinstance(cj, dict) else None
+        if isinstance(oa, dict) and oa.get("accountUuid") != account:
+            del cj["oauthAccount"]
+            replace_file(path, json.dumps(cj, indent=2, ensure_ascii=False), os.stat(path).st_mode & 0o7777)
+    except OSError as e:
+        say(f"Could not update {home_path(CLAUDE_JSON)}: {e.strerror or e}", "yellow", err=True)
+    finally:
+        os.rmdir(lock)
+
+
+def sync_cli_login(cfg, name, account):
+    """Point Claude Code's own login here (`claude /login`) at `name`, the account Claude Desktop uses (id
+    `account`, None when unknown), with that account's token: [result, detail], or None when it does not
+    apply (`follow_desktop` off, or Claude Desktop's account not linked). A live login of that account
+    stays; so does one whose account cannot be told. The result is one of LOGIN_RESULTS; `detail` says why
+    for "failed". It never raises."""
+    if not follows_desktop(cfg) or not name or name == account:
+        return None
+    try:
+        return _sync_cli_login(cfg, name, account)
+    except Exception as e:
+        return ["failed", type(e).__name__]
+
+
+def _sync_cli_login(cfg, name, account):
+    acc = find_account(cfg, name)
+    if acc is None:
+        return ["no-token", ""]
+    token_store = acc.get("store", "file")
+    if token_missing(name, token_store, timeout=SECURITY_TIMEOUT):
+        return ["no-token", ""]
+    token = token_get(name, token_store, timeout=SECURITY_TIMEOUT)
+    if not token:
+        return ["failed", "could not read the token"]
+    store = login_store()
+    result = "ok"
+    with Locked():  # other claude-relay processes here never interleave with this read and write
+        for attempt in (1, 2):
+            try:
+                data, raw = read_cli_store(store)
+            except LoginStoreError as e:
+                return ["failed", str(e)]
+            if is_token_login(data, token):
+                break
+            if is_live_login(data):
+                cached = cached_cli_account()
+                if account is None or cached is None or cached == account:
+                    return ["ok", ""]
+            new = {k: v for k, v in data.items() if k not in SIGN_OUT_KEYS}
+            new["claudeAiOauth"] = {"accessToken": token, "scopes": ["user:inference"]}
+            if store == "file":  # a `claude` may have written it since: start again from what it wrote
+                try:
+                    now = CLI_CREDENTIALS.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    now = None
+                except (OSError, UnicodeDecodeError):
+                    now = False
+                if now != raw:
+                    if attempt == 1:
+                        continue
+                    return ["failed", "the file kept changing"]
+            try:
+                write_cli_store(store, new)
+                back, _ = read_cli_store(store)
+            except LoginStoreError as e:
+                return ["failed", str(e)]
+            if not is_token_login(back, token):
+                return ["failed", "the token was not there when read back"]
+            result = "written"
+            break
+    if account:
+        drop_foreign_oauth_account(account)
+    return [result, ""]
+
+
+def login_pair(value):
+    """A [result, detail] from a host's reply, or None when it is not one."""
+    if isinstance(value, list) and len(value) == 2 and value[0] in LOGIN_RESULTS and isinstance(value[1], str):
+        return value
+    return None
+
+
+def switch_report(where, pair, name):
+    """(text, color) for what sync_cli_login did on the machine `where` ("on this machine", "on HOST");
+    None when there is nothing to say."""
+    result, detail = pair
+    if result == "written":
+        return f"Claude Code's own login {where} now uses {name}.", "green"
+    if result == "no-token":
+        return (f"Claude Code's own login {where} is not {name}'s: this machine has no token for {name}. "
+                f"Run `{PROG} accounts add {name}` there."), "yellow"
+    if result == "failed":
+        return (f"Could not switch Claude Code's own login {where} to {name} ({detail}). "
+                f"Run `claude /login` there and sign in to {name}."), "yellow"
+    return None
+
+
+def say_login(cfg, where, pair, name, login, account):
+    """Say what became of Claude Code's own login `where`: the switch, or, when there was none, the note on
+    a login of another account."""
+    if pair is not None:
+        report = switch_report(where, pair, name)
+    else:
+        note = login_note(cfg, where, login, account)
+        report = (note[0], "yellow") if note else None
+    if report:
+        say(*report)
 
 
 def resolve_org(cards_root, acct, cli):
@@ -1950,8 +2227,10 @@ def cmd_desktop(args):
     if acct:
         cfg = load_config()
         name = desktop_key(cfg, acct)
+        switched = None
         if follows_desktop(cfg) and not args.dry_run:
             write_claude_env(cfg, name)
+            switched = sync_cli_login(cfg, name, acct)
             linked = find_account(cfg, name) is not None
             if linked:
                 say_terminal("on this machine", name, terminal_status(cfg, name))
@@ -1959,17 +2238,15 @@ def cmd_desktop(args):
                 say(f"Note: Claude Desktop's account {acct} is not linked to a {PROG} account, so `claude` "
                     f"started from a shell uses its own login. Link it: {PROG} accounts link NAME {acct}", "yellow")
             for host in hosts:  # each host points its own claude.env at the account, from its own token store
-                reply, _ = remote_sync(host, {"desktop": name, "terminal": linked, "login": True})
+                reply, _ = remote_sync(host, {"desktop": name, "desktop_account": acct, "terminal": linked,
+                                              "login": True})
                 if isinstance(reply, dict):
                     if linked:
                         say_terminal(f"on {host}", name, reply.get("terminal"), reply.get("claude_env"))
-                    note = login_note(cfg, f"on {host}", reply.get("login"), acct)
-                    if note:
-                        say(note[0], "yellow")
-        # Also when shells follow Claude Desktop: a `claude` that gets no token still uses the login.
-        note = login_note(cfg, "on this machine", cli_login(), acct)
-        if note:
-            say(note[0], "yellow")
+                    say_login(cfg, f"on {host}", login_pair(reply.get("login_switch")), name, reply.get("login"),
+                              acct)
+        if not args.dry_run:
+            say_login(cfg, "on this machine", switched, name, cli_login(), acct)
         history =[h for h in (load_state().get("watch") or {}).get("history") or []
                    if isinstance(h, list) and len(h) == 2]
         foreign = foreign_artifacts(cards.items(), acct, history)
@@ -2147,12 +2424,17 @@ def internal_sync(payload):
         if p.get("desktop"):
             st["desktop"], st["desktop_at"] = p["desktop"], time.time()
     st = update_state(upd)
+    login_switch = None
     if p.get("desktop"):
         write_claude_env(cfg, p["desktop"])  # `claude` started from a shell here follows Claude Desktop too
+        # Claude Code's own login here too, with this host's token: the payload carries only names.
+        login_switch = sync_cli_login(cfg, p["desktop"], p.get("desktop_account"))
     out = scan_transcripts(DEFAULT_PROJECTS, float(p["since"]), p.get("check") or [], bool(p.get("turns"))) \
         if "since" in p else {}
     if p.get("terminal"):
         out["terminal"], out["claude_env"] = terminal_status(cfg, p["desktop"]), home_path(CLAUDE_ENV)
+    if p.get("desktop"):
+        out["login_switch"] = login_switch
     if p.get("login"):
         out["login"] = cli_login()
     if isinstance(p.get("artifacts"), dict):
@@ -2394,7 +2676,8 @@ def watch_pass(cfg):
         if active:
             payload["active"] = active
         if account:
-            payload["desktop"] = desktop_key(cfg, account)  # `run` on the host follows it
+            payload["desktop"] = desktop_key(cfg, account)  # `run` and the login on the host follow it
+            payload["desktop_account"] = account
             payload["login"] = True
         if due:
             payload["turns"] = True
@@ -2419,19 +2702,38 @@ def watch_pass(cfg):
                                         check.get("local", []), due)
     since["local"] = now
 
-    # Claude Code's own login on each machine, said once while it is not Claude Desktop's account. Only
-    # a login read as that account clears it: an unreadable ~/.claude.json or a host not reached keeps it.
+    # Claude Code's own login on each machine follows Claude Desktop's account. What became of it is said
+    # once per [result, name]; a write is also logged each time. When there is no switch (follow_desktop
+    # off), a login of another account is said once. A host not reached keeps its entry.
     if account:
+        name = desktop_key(cfg, account)
         noted = dict(w.get("login") or {})
+        switched = {host: login_pair(res.get("login_switch")) for host, res in results.items() if host != "local"}
+        switched["local"] = sync_cli_login(cfg, name, account)
         logins = {host: res.get("login") for host, res in results.items() if host != "local"}
         logins["local"] = cli_login()
         for host, login in logins.items():
+            where = "on this machine" if host == "local" else f"on {host}"
+            pair = switched.get(host)
+            if pair is not None:
+                key = [pair[0], name]
+                if pair[0] == "ok":
+                    if noted.get(host) != ["written", name]:
+                        noted.pop(host, None)
+                    continue
+                text, color = switch_report(where, pair, name)
+                if pair[0] == "written" or noted.get(host) != key:
+                    wsay(text, color)
+                if noted.get(host) != key:
+                    notify(cfg, "claude-relay", text)
+                    noted[host] = key
+                continue
             if not (isinstance(login, list) and len(login) == 2 and login[0]):
                 continue
             if login[0] == account:
                 noted.pop(host, None)
             elif noted.get(host) != [login[0], account]:
-                note, short = login_note(cfg, "on this machine" if host == "local" else f"on {host}", login, account)
+                note, short = login_note(cfg, where, login, account)
                 wsay(note, "yellow")
                 notify(cfg, "claude-relay", f"{short}. Run `claude /login` there to change it.")
                 noted[host] = [login[0], account]

@@ -154,7 +154,7 @@ Non-interactive runs work too: `claude-relay run -p "…"` continues on the next
 ### 4. Every `claude` on the account Claude Desktop uses
 
 The alias only covers the `claude` you type. A `claude` that something else starts skips it and
-signs in with the machine's own login, often another account: `claude -p` from a Code-tab session's
+signs in with the machine's own login (below): `claude -p` from a Code-tab session's
 Bash tool (Claude Desktop gives its sessions its token, not the commands they run), `env claude …`,
 a script. To put every `claude` started from a shell on the account Claude Desktop uses, add this
 line on the Mac and on each SSH host, to `~/.zshenv` (zsh reads it in every shell, including the
@@ -170,8 +170,17 @@ signed in to, on the Mac and on the hosts you added with `remote add`. The file 
 each shell starts, it reads that account's token from the machine's own store (Keychain or
 `tokens/`), so every machine needs the token (`claude-relay accounts add NAME` there). After copying
 the sessions, `desktop` says for the Mac and for each host whether a new shell uses that account,
-and what to fix when it does not. It also says when Claude Code's own login there (`claude /login`)
-is another account, because a `claude` that gets no token, outside these shells, uses that login.
+and what to fix when it does not.
+
+A `claude` that gets no token, outside these shells, uses Claude Code's own login (`claude /login`).
+So `desktop` and every `watch` pass also switch that login, on the Mac and on each host, to the
+account Claude Desktop uses. They write that account's token, from the same machine's store, where
+Claude Code keeps its login: the Keychain item `Claude Code-credentials` on macOS, and
+`~/.claude/.credentials.json` elsewhere (in `$CLAUDE_CONFIG_DIR` when it is set). Only the token's
+entry changes; the logins of your MCP servers stay. A `claude /login` of that same account stays as
+it is, because it has more scopes than the token, which can only make model requests. A
+`claude /login` of another account, or a `claude /logout`, is undone at the next `watch` pass. A
+`claude` that is running picks up the new login after its next failed request.
 
 Shells that are already open follow too. In an interactive zsh or bash, `claude.env` adds a check
 that runs before each prompt. The check reads the file's first line and loads the file again when
@@ -307,7 +316,7 @@ owns it.
 | ---- | ---- |
 | Each switch | Sign Claude Desktop in to the account the notification names, and open the Code tab. |
 | Once per account | `claude-relay accounts link NAME ACCOUNT_ID` (ids from `claude-relay desktop --list`). |
-| Once per account per year | `claude setup-token`, then `claude-relay accounts add NAME` on each machine where you use the terminal (the same token works on all of them). |
+| Once per account per year | `claude setup-token`, then `claude-relay accounts add NAME` on each machine where you use the terminal or Claude Code's own login (the same token works on all of them). |
 | Once | `claude-relay service install` (starts `watch` now and at every login). |
 | Once per host, and after each upgrade | `claude-relay remote install HOST` (copies claude-relay and the account names there). |
 | Once per machine | Start Claude through claude-relay: `alias claude='claude-relay run'` in your shell. |
@@ -328,10 +337,11 @@ SSH hosts need nothing running, and `watch` needs nothing installed on them: the
 script to `python3 -` over SSH. Install claude-relay on a host (`remote install`) to use
 `claude-relay run` there. Tokens are never copied between machines.
 
-A plain `claude` started without claude-relay keeps its own `/login` account and does not follow.
-When that login, on the Mac or on a host, is not the account Claude Desktop uses, `watch` says so
-once, in its log and as a notification. claude-relay does not change the login: run `claude /login`
-there.
+A plain `claude` started without claude-relay uses Claude Code's own login, and `watch` switches
+that login to the account Claude Desktop uses, on the Mac and on each host
+([Terminal, step 4](#4-every-claude-on-the-account-claude-desktop-uses)). Each switch goes to the
+log, and the first one for an account also to a notification. When a machine has no token for that
+account, or the switch fails, `watch` says so once.
 
 Errors from before `watch` started are ignored: it only knows which account they belong to from
 the moment it sees Claude Desktop signed in. Rotating accounts automatically is exactly what
@@ -358,8 +368,10 @@ claude-relay remote add my-server    # a host name that works with plain `ssh my
 
 From then on, `claude-relay desktop` stops those helpers on each switch (Claude Desktop starts new
 ones with the current account), and `claude-relay watch` keeps the host's exhausted accounts in
-sync with the Mac. It needs key-based SSH login (no password prompt). Running sessions on that host
-are interrupted, so let replies finish before switching (`watch` waits for that on its own).
+sync with the Mac. Both also switch the host's own Claude Code login to the account Claude Desktop
+uses, with the host's token (`claude-relay accounts add NAME` there). It needs key-based SSH login
+(no password prompt). Running sessions on that host are interrupted, so let replies finish before
+switching (`watch` waits for that on its own).
 
 ---
 
@@ -434,7 +446,7 @@ claude-relay artifacts shared --all genesis             # mark every artifact of
 | `cooldown_minutes` | `30` | How long to skip an account that hit its limit when its reset time is unknown. |
 | `claude_bin` | `claude` | The Claude Code command to start. |
 | `notify` | `true` | macOS notification when an account switch happens. |
-| `follow_desktop` | `true` | `run` uses the account Claude Desktop uses (published by `watch`) and moves with it; `desktop` and `watch` point `claude.env` at it. |
+| `follow_desktop` | `true` | `run` uses the account Claude Desktop uses (published by `watch`) and moves with it; `desktop` and `watch` point `claude.env` and Claude Code's own login at it. Off: claude-relay leaves the login as it is. |
 | `resume_prompt` | *(see `config`)* | What `watch`'s resume task sends to each session that stopped on the limit. |
 
 Files live in `~/.config/claude-relay/` (or `$XDG_CONFIG_HOME/claude-relay`, or
@@ -506,6 +518,15 @@ The Claude Desktop file format was worked out by observation and may change in a
   only `claude`. Leave the line out if you run tools from that shell that you do not trust with it.
 - `claude-relay accounts add` hides the token while you paste it, and on macOS the token is passed
   to the Keychain through standard input, so it never shows up in the process list.
+- With `follow_desktop` on, `desktop` and `watch` write the token of the account Claude Desktop uses
+  into Claude Code's own credentials store on each machine (see
+  [Terminal, step 4](#4-every-claude-on-the-account-claude-desktop-uses)), so every `claude` there
+  can use it. On macOS, claude-relay writes that Keychain item the way Claude Code does: through
+  standard input while the command fits in 4032 characters, and as `security` arguments when it is
+  longer. The item also holds your MCP servers' logins (`mcpOAuth`), so with several of them it is
+  often longer. Then the whole item, that token and those logins, shows in the process list to any
+  user of the Mac while that `security` command runs. Claude Code does the same each time it
+  refreshes a login that long. Turn `follow_desktop` off if you do not want this.
 - A token from `claude setup-token` can only make model requests and lasts one year. If one leaks,
   revoke it from your Claude account settings and run `claude-relay accounts remove`.
 - `claude-relay desktop` backs up the whole card folder before writing and never modifies or
@@ -548,18 +569,34 @@ have separate logins. Load `claude.env` in your shells
 ([Terminal, step 4](#4-every-claude-on-the-account-claude-desktop-uses)) and use `claude-relay run`.
 `claude-relay desktop` says, for the Mac and each host, whether a new shell uses Claude Desktop's
 account. A shell opened before 2.6.0 does not check `claude.env` before its prompts: open it again.
+`desktop` and `watch` also switch Claude Code's own login: check what they said about it on that
+machine (below).
 
-**"Claude Code's own login on HOST (`claude /login`) is X, not Y"** — That machine's `claude /login`
+**"Claude Code's own login on HOST is not NAME's: this machine has no token for NAME"** — Add the
+token there: `claude-relay accounts add NAME`. The next `watch` pass switches the login.
+
+**"Could not switch Claude Code's own login on HOST to NAME (…)"** — The reason is in the
+parentheses: a locked Keychain, a credentials store that is not JSON, a folder that cannot be
+written. Fix it, or run `claude /login` there and sign in to NAME. claude-relay reads and writes the
+login where Claude Code keeps it, in `$CLAUDE_CONFIG_DIR` when that is set: `service install` gives
+`watch` the `CLAUDE_CONFIG_DIR` of the shell that runs it (after you set or change it, run
+`service install` again), and on a host, `watch` sees it only if a non-interactive SSH command gets
+it there (for zsh, `~/.zshenv`). If `claude auth status` still names another account after a switch,
+check that variable and `$USER` there.
+
+**"Claude Code's own login on HOST (`claude /login`) is X, not Y"** — Given only where claude-relay
+does not switch the login: `follow_desktop` is off on that machine. That machine's `claude /login`
 is another account than Claude Desktop's. Shells that load `claude.env` and `claude-relay run` use
 Claude Desktop's account anyway. A `claude` started without a token from claude-relay uses X: a
 cron job, or a shell that does not load `claude.env`. To change it, run `claude /login` on that
-machine and sign in to Y. claude-relay does not change the login itself. The login's refresh token
-changes as it is used, and every `claude` on the machine shares it. `watch` says this once for each
+machine and sign in to Y, or turn `follow_desktop` on there. `watch` says this once for each
 machine, and again only when the login or Claude Desktop's account changes. claude-relay reads the
 login where Claude Code keeps it: `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json` when
-`CLAUDE_CONFIG_DIR` is set. `service install` gives `watch` the `CLAUDE_CONFIG_DIR` of the shell
-that runs it: after you set or change it, run `service install` again. On a host, `watch` sees it
-only if a non-interactive SSH command gets it there (for zsh, `~/.zshenv`).
+`CLAUDE_CONFIG_DIR` is set.
+
+**A `claude /login` was replaced** — With `follow_desktop` on, claude-relay replaces a login of
+another account, an expired one and a `claude /logout`. It does not restore them: run
+`claude /login` again after turning `follow_desktop` off.
 
 **"Claude can't use thinking from another organization"** — The session was continued in another
 account than the one that wrote its thinking. See **Thinking** under

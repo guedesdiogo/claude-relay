@@ -1,5 +1,41 @@
 # Changelog
 
+## 2.8.0 — 2026-12-13
+
+- Claude Code's own login (`claude /login`) now follows Claude Desktop. A `claude` that gets no
+  token from claude-relay uses that login: one from an app, cron or a script with a clean
+  environment. Until now claude-relay only said when that login was another account (2.6.3), and it
+  said nothing when there was no login at all.
+  - `desktop` and every `watch` pass write the token of the account Claude Desktop uses where Claude
+    Code keeps its login. On macOS this is the Keychain item `Claude Code-credentials`; elsewhere,
+    `~/.claude/.credentials.json`. With `CLAUDE_CONFIG_DIR` set, it is the item or file of that
+    folder.
+  - On each host, `watch` and `desktop` have `_sync` write the host's own token for that account.
+    No token leaves its machine: the hosts get only the account's name and id.
+  - Only the login's entry changes. The logins of MCP servers (`mcpOAuth`) stay.
+  - A live `claude /login` of that same account stays as it is. It has more scopes than the token,
+    which can only make model requests.
+  - When `~/.claude.json` still names another account (`oauthAccount`), claude-relay removes that
+    entry under Claude Code's own lock, so `claude auth status` and `/status` stop naming it.
+  - Each switch is logged and said in green: "Claude Code's own login on this machine now uses
+    NAME." When a machine has no token for that account, or the switch fails, claude-relay says why
+    and what to run.
+  - All this is under `follow_desktop`. With it off, claude-relay leaves the login alone and gives the
+    2.6.3 note as before.
+- On macOS, claude-relay writes that Keychain item the way Claude Code does. While the command fits
+  in 4032 characters, it goes through standard input. When it is longer, it goes as `security`
+  arguments. The item also holds the MCP servers' logins, so with several of them it is often
+  longer. Then the whole item (that token and those logins) shows in the process list to any user of
+  the Mac while that `security` command runs. Claude Code does the same each time it refreshes a
+  login that long.
+
+**Upgrading:** `follow_desktop` is on by default, so the first `watch` pass after the upgrade
+replaces each machine's Claude Code login with the token of the account Claude Desktop uses. Only a
+live login of that account stays. A replaced `claude /login` is not restored. To keep your own
+login, run `claude-relay config follow_desktop false` first; this also stops `run` and `claude.env`
+from following Claude Desktop. The hosts need no update: `watch` and `desktop` send them this
+script.
+
 ## 2.7.1 — 2026-12-11
 
 - `artifacts.html`: the copy button next to each pending artifact now copies its link alone, ready to

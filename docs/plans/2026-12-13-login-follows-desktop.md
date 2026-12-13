@@ -23,6 +23,10 @@ Goal: on the Mac and on each host that `watch` or `desktop` reaches, a `claude` 
 token uses Claude Desktop's account. Success: `claude auth status`, run without
 `CLAUDE_CODE_OAUTH_TOKEN`, says `loggedIn: true`, and `claude -p` answers on that account.
 
+How: on the Mac, each `watch` pass and each `desktop` run write the token of Claude Desktop's account
+into the Mac's credentials store. On each host, `_sync` does the same with the host's own copy of
+that token. No token leaves its machine: the SSH payload carries only the account's name and id.
+
 Non-goals:
 
 - Keeping a `/login` of another account while `follow_desktop` is on.

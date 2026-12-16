@@ -8,5 +8,6 @@
 - No kanban: plans go in `docs/plans/`, PRs have no issue, and a PR merges under the prumo merge
   conditions. The gate's warnings (`aviso=` lines in `prumo/portao`) do not hold it (prumo D56).
   With the repo variable `PRUMO_AUTOMERGE` at `ligado`, the gate does the merge itself (prumo D59).
-  A merge that bumps the version publishes the release (`release.yml`), so `package.json` is a
-  protected path in `.prumo/qualidade/portao.json`: the gate never merges that PR, a session does.
+  A merge that bumps the version publishes the release (`release.yml`). The gate treats
+  `package.json` as a protected path, so it leaves that PR to a session, unless the owner added
+  `ordem-do-owner` after its last push. A PR with `merge:manual` needs the owner's order in the turn.

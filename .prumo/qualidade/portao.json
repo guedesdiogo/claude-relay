@@ -1,1 +1,1 @@
-{"kanban": false, "protegidos": []}
+{"kanban": false, "protegidos": ["package.json"]}

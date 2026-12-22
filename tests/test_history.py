@@ -147,9 +147,16 @@ class CountTests(HistoryCase):
             with self.subTest(name):
                 self.put("ssh-1/agent-1.jsonl", entry)
                 self.put("a/s1.jsonl", line(name, t), mode="a")
-                self.refresh()
+                self.assertIn("Not counted: 1 damaged transcript.", self.refresh())
                 self.assertIn(name, self.rows())
                 self.assertNotIn("bad", self.rows())
+
+    def test_a_damaged_card_does_not_stop_the_refresh(self):
+        self.put("a/s1.jsonl", line("r1", self.now - HOUR))
+        self.assertNotIn("Not counted", self.refresh())
+        self.h.session("home", "s1", originCwd="/Users/x/\ud800")
+        self.refresh()
+        self.assertEqual(self.rows()["r1"][3], "tool")
 
     def test_nothing_of_the_conversation_is_kept(self):
         self.put("a/s1.jsonl", line("r1", self.now - HOUR, tools=[("Bash", f"cat {SECRET}"), "Read"]))

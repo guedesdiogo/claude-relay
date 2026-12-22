@@ -4152,14 +4152,17 @@ def cmd_observe_refresh():
         die(f"No history was read: {why}.")
     cards = card_facts(logical_sessions(dashboard_cards(DEFAULT_CARDS)[0], DEFAULT_CARDS))
     files = history_files(DEFAULT_PROJECTS, since)
-    changed = size = 0
+    changed = size = damaged = 0
     shown = time.time()
     try:
         for n, item in enumerate(files, 1):
             try:
                 read = refresh_file(db, DEFAULT_PROJECTS, item, cards)
-            except (OSError, ValueError, OverflowError):
-                continue  # gone, not readable or damaged: the next refresh tries again
+            except OSError:
+                continue  # gone, or not readable: the next refresh tries again
+            except (ValueError, OverflowError):  # a value that is no number, text or file name
+                damaged += 1
+                continue
             if read is not None:
                 changed, size = changed + 1, size + read
             if sys.stderr.isatty() and time.time() - shown > 1:
@@ -4175,8 +4178,11 @@ def cmd_observe_refresh():
             for session, host, project in db.execute("SELECT DISTINCT session, host, project FROM requests").fetchall():
                 card = cards.get(session)
                 if card and (host is None or card["project"] not in (None, project)):  # it came after the transcript
-                    db.execute("UPDATE requests SET host = coalesce(host, ?), project = coalesce(?, project) WHERE session = ?",
-                               (card["host"], card["project"], session))
+                    try:
+                        db.execute("UPDATE requests SET host = coalesce(host, ?), project = coalesce(?, project) "
+                                   "WHERE session = ?", (card["host"], card["project"], session))
+                    except ValueError:
+                        continue  # a damaged card: a name that is no text
             db.executemany("DELETE FROM files WHERE path = ?",
                            [(p,) for p, in db.execute("SELECT path FROM files").fetchall() if p not in names])
             db.execute("INSERT OR REPLACE INTO meta VALUES ('refreshed_at', ?)", (now,))
@@ -4191,6 +4197,8 @@ def cmd_observe_refresh():
         print("\r\033[K", end="", file=sys.stderr)
     say(f"Read {changed} file{'' if changed == 1 else 's'} ({size / 1e6:.1f} MB). The history has {kept} requests of the "
         f"last {HISTORY_DAYS} days.", "green")
+    if damaged:
+        say(f"Not counted: {damaged} damaged transcript{'' if damaged == 1 else 's'}.", "yellow")
     say(f"See them with: {PROG} observe report")
     return 0
 

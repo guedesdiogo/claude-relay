@@ -161,6 +161,17 @@ class AccountTests(DashboardCase):
                 self.setUp()
                 self.assertEqual(self.limited(*sessions), (None, True))
 
+    def test_a_rejected_token_still_asks_for_attention(self):
+        # Claude Desktop answers with a login of its own, which says nothing about claude-relay's token.
+        self.h.config("work")
+        self.h.watch_state("work", exhausted={"work": {"until": self.now + DAY / 2, "reason": relay.TOKEN_REJECTED,
+                                                       "since": self.now - DAY / 2}})
+        self.h.session("work", "s1", age=60)
+        self.h.transcript("s1", ended_turn(self.now - 60), age=60)
+        snap = self.h.snapshot()
+        self.assertIsNone(snap["accounts"][0]["answered_at"])
+        self.assertIn("account_blocked", [a["kind"] for a in snap["attention"]])
+
     def test_a_window_at_the_threshold_blocks_whatever_answered(self):
         self.h.config("work")
         self.h.watch_state("work", exhausted={"work": {"until": self.now + DAY, "since": self.now - 2 * DAY}},

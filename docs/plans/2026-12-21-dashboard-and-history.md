@@ -119,6 +119,7 @@ Times are UTC, ISO 8601; the page shows them in local time. Unknown is null, nev
   `available` when at least one window is measured, else `unknown`.
 - `answered_at` is set when only a mark blocks the account and it answered a session anyway: the newest reply of a
   session `observed` on it, more than 10 minutes after the mark and after the last limit error of its sessions.
+  A mark for a rejected token never gets it: Claude Desktop answers with its own login.
   The page then says "Marked blocked". The status stays `blocked`, because `run` and `watch` go by the mark, and
   the reply may come from extra usage or from a model with a limit of its own.
 - A window whose reset has passed is `reset`, with no percentage. The status line now records `at` for each

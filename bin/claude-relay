@@ -3704,8 +3704,11 @@ def account_label(cfg, account):
 def answered_since(name, state, threshold, evidence, now):
     """When `name` last answered a session although a mark says it is at its limit; None when nothing shows that.
     The mark is not touched: `run` and `watch` go by it until it ends or `reset` clears it."""
-    since = number(mark_since(state["exhausted"].get(name)))
-    if not since or account_block(name, {"usage": state["usage"]}, threshold, now):
+    mark = state["exhausted"].get(name)
+    since = number(mark_since(mark))
+    if not since or mark.get("reason") == TOKEN_REJECTED:
+        return None  # Claude Desktop answers with its own login: that does not make the token good
+    if account_block(name, {"usage": state["usage"]}, threshold, now):
         return None  # the measured usage blocks it too
     mine = [e for e in evidence.values() if e and e["account"] == name]
     # A mark keeps its first `since` when another session stops on the same window later.

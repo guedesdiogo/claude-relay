@@ -18,6 +18,16 @@
 - `watch` parses a Code-tab card only when the file changed. It used to parse all of them on every pass
   to find the published artifacts. With thousands of sessions that kept a good part of a CPU core busy
   all the time.
+- `desktop` keeps the 5 newest backups of the card folder and deletes the older ones, also when `watch`
+  starts it. Until now it kept every one, and with thousands of sessions they filled the disk.
+  `claude-relay config desktop_backups N` changes the number, and `0` keeps them all.
+- On an APFS volume, those backups are now clones, which take almost no space until cards change.
+- A backup that fails midway, for example on a full disk, no longer leaves part of a folder that looks
+  like a good backup, and it deletes no older one.
+
+**Upgrading:** the first `desktop` run or `watch` move after the upgrade deletes all but the 5 newest
+`claude-code-sessions_backup_<date>_<time>` folders. To keep them all, run
+`claude-relay config desktop_backups 0` right after the upgrade; to keep one, rename its folder.
 
 ## 2.8.0 — 2026-12-13
 

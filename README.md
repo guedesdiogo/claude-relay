@@ -531,6 +531,7 @@ with many gigabytes; after that it goes on from where it stopped. It uses no tok
 | `claude_bin` | `claude` | The Claude Code command to start. |
 | `notify` | `true` | macOS notification when an account switch happens. |
 | `follow_desktop` | `true` | `run` uses the account Claude Desktop uses (published by `watch`) and moves with it; `desktop` and `watch` point `claude.env` and Claude Code's own login at it. Off: claude-relay leaves the login as it is. |
+| `desktop_backups` | `5` | How many copies of the card folder `desktop` keeps, counting the one it just made. It deletes the older ones. `0` = keep them all. |
 | `resume_prompt` | *(see `config`)* | What `watch`'s resume task sends to each session that stopped on the limit. |
 
 Files live in `~/.config/claude-relay/` (or `$XDG_CONFIG_HOME/claude-relay`, or
@@ -614,8 +615,16 @@ The Claude Desktop file format was worked out by observation and may change in a
 - A token from `claude setup-token` can only make model requests and lasts one year. If one leaks,
   revoke it from your Claude account settings and run `claude-relay accounts remove`.
 - `claude-relay desktop` backs up the whole card folder before writing and never modifies or
-  deletes transcripts. Undo: quit Claude Desktop, replace `claude-code-sessions` with the backup
-  folder `claude-code-sessions_backup_<date>_<time>`, reopen.
+  deletes transcripts. On an APFS volume, the usual one on a Mac, the backup is a clone: it takes
+  almost no space until cards change, although Finder and `du` show its full size.
+- It keeps the 5 newest backups and deletes the older ones, also when `watch` starts it. Change the
+  number with `claude-relay config desktop_backups N`; `0` keeps them all. To keep one backup for
+  good, rename its folder: `desktop` only deletes folders with exactly the name it gives them.
+- Undo: quit Claude Desktop, replace `claude-code-sessions` with a backup folder
+  `claude-code-sessions_backup_<date>_<time>` (a second one in the same second ends in `_2`), reopen.
+  Choose by the date and time in the name: every run makes a backup, so after a second run or a
+  retry by `watch` the newest one already has the first run's changes. A folder that ends in
+  `.partial` is a copy that was interrupted: do not restore it, you can delete it.
 
 Claude Code deletes transcripts older than 30 days by default. To keep sessions longer, put this in
 `~/.claude/settings.json` on each machine:

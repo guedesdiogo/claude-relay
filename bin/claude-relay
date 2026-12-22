@@ -100,6 +100,8 @@ DEFAULT_CONFIG = {
     "remotes": [],                # SSH hosts where Claude Desktop runs remote sessions
     "notify": True,               # macOS notification when an account switch happens
     "follow_desktop": True,       # `run` uses the account Claude Desktop uses (published by `watch`)
+    "desktop_backups": 5,         # copies of the card folder `desktop` keeps; 0 = all. `watch` tries a move up to
+                                  # RESTORE_ATTEMPTS times and each try makes one, so keep more than that
     "resume_prompt": ("This session stopped when its Claude account hit its usage limit, and claude-relay "
                       "moved it to another account. Background tasks and notifications from that time may "
                       "be lost, so check the real state first. Continue exactly where you left off."),
@@ -752,7 +754,7 @@ def cmd_reset(args):
 
 CONFIG_KEYS = {
     "threshold": int, "continue_prompt": str, "cooldown_minutes": int, "claude_bin": str, "notify": None,
-    "follow_desktop": None, "resume_prompt": str,
+    "follow_desktop": None, "desktop_backups": int, "resume_prompt": str,
 }
 
 
@@ -773,6 +775,10 @@ def cmd_config(args):
             v = int(args.value)
             if not 1 <= v <= 100:
                 die("threshold must be between 1 and 100 (100 = switch only when the limit is hit).")
+        elif args.key == "desktop_backups":
+            v = int(args.value)
+            if v < 0:
+                die("desktop_backups must be 0 (keep them all) or more.")
         elif CONFIG_KEYS[args.key] is None:  # on/off settings
             v = args.value.lower() in ("1", "true", "yes", "on")
         else:
@@ -1887,15 +1893,55 @@ def same_dir(a, b):
         return str(a) == str(b)
 
 
+def clone_file(src, dst):
+    """shutil.copy2, but on APFS a clone, which shares the file's blocks until one of the two changes."""
+    if IS_MAC:
+        import ctypes  # only here: `run` and its hooks start often and do not need it
+        if ctypes.CDLL(None).clonefile(os.fsencode(src), os.fsencode(dst), 0) == 0:
+            return dst
+    return shutil.copy2(src, dst)
+
+
 def make_backup(cards_root):
+    """Copy the card folder to `<cards_root>_backup_<date>_<time>`. The copy gets that name once it is complete,
+    so a full disk leaves no part of a backup that looks like a good one."""
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     bk = Path(f"{cards_root}_backup_{stamp}")
     n = 2
     while bk.exists():
         bk = Path(f"{cards_root}_backup_{stamp}_{n}")
         n += 1
-    shutil.copytree(cards_root, bk)
+    tmp = bk.with_name(f"{bk.name}.{os.getpid()}.partial")
+    try:
+        shutil.copytree(cards_root, tmp, copy_function=clone_file)
+        tmp.rename(bk)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     return bk
+
+
+def prune_backups(cards_root, made, keep):
+    """Delete the backups of `cards_root` past the `keep` newest, counting `made`, the one just made, which
+    always stays. 0 keeps them all. Only real folders with exactly a name make_backup gives are touched, and
+    the name gives their order: a copy takes the card folder's own modification time."""
+    if keep < 1:
+        return
+    name = re.compile(re.escape(cards_root.name) + r"_backup_([0-9]{8}_[0-9]{6})(?:_([2-9]|[1-9][0-9]+))?")
+    old = []
+    for p in cards_root.parent.iterdir():
+        m = name.fullmatch(p.name)
+        if m and p.name != made.name and p.is_dir() and not p.is_symlink():
+            old.append((m.group(1), int(m.group(2) or 1), p))
+    deleted = 0
+    for _, _, p in sorted(old, reverse=True)[keep - 1:]:
+        try:
+            shutil.rmtree(p)
+            deleted += 1
+        except OSError as e:
+            say(f"Could not delete the old backup {p}: {e}", "yellow")
+    if deleted:
+        say(f"Deleted {deleted} old backup(s); the {keep} newest stay (`{PROG} config desktop_backups`).", "gray")
 
 
 def desktop_list(cards_root):
@@ -2124,6 +2170,7 @@ def cmd_desktop(args):
     if not args.no_backup and not args.dry_run and cards_root.exists():
         bk = make_backup(cards_root)
         say(f"Backup            : {bk}", "green")
+        prune_backups(cards_root, bk, load_config()["desktop_backups"])
 
     all_cards = iter_cards(cards_root)
     tmpl = load_json(min(all_cards, key=lambda p: p.stat().st_size)) if all_cards else None

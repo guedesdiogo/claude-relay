@@ -83,6 +83,9 @@ class ArtifactsTests(unittest.TestCase):
         data, page = self.files(remote=True)
         self.assertEqual(len(data["items"]), 2)
         self.assertIn("artifact/two", page)
+        # The whole index goes in one ssh argument: what only the Mac uses stays here.
+        self.assertEqual({k for i in data["items"].values() for k in i}, {"owner", "title", "session", "updatedAt"})
+        self.assertIn("account", next(iter(self.files()[0]["items"].values())))
         r = self.h.relay_on_host("artifacts", "shared", "https://claude.ai/artifact/two")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.watch()

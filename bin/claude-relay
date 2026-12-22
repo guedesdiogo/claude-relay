@@ -2732,7 +2732,7 @@ def watch_pass(cfg):
         results[host] = reply
         since[host] = now
         # Its own call, so a list too long for one ssh argument never stops the marks above.
-        areply, aerr = remote_sync(host, {"artifacts": arts}) if arts else ({}, None)
+        areply, aerr = remote_sync(host, {"artifacts": for_hosts(arts)}) if arts else ({}, None)
         if areply is None:
             wsay(f"Could not send the artifacts index to {host} ({aerr}).", "yellow")
         elif areply.get("artifacts_shared"):
@@ -2968,8 +2968,8 @@ def item_account(cfg, item):
 
 def scan_artifacts(cfg, cards_root, history, known=None):
     """{url: {owner, account, title, session, sessionId, updatedAt}} for every artifact in a Code-tab card
-    that is not deleted. `account` is the owner's Claude Desktop account, which a new name does not change. Like foreign_artifacts, an artifact belongs to the account Claude Desktop was signed in to
-    at its updatedAt; one from before `watch`'s history has no known owner and is left out. The same
+    that is not deleted. `account` is the owner's Claude Desktop account, which a new name does not change.
+    Like foreign_artifacts, an artifact belongs to the account Claude Desktop was signed in to at its updatedAt; one from before `watch`'s history has no known owner and is left out. The same
     session's card in several accounts lists the same artifacts: the newest entry wins. An artifact
     already in `known` (the previous pass's items) keeps its owner, since watch's history is short."""
     known = known or {}
@@ -2994,6 +2994,12 @@ def scan_artifacts(cfg, cards_root, history, known=None):
                                    "session": card.get("title") or card.get("cliSessionId") or "",
                                    "sessionId": card.get("sessionId"), "updatedAt": entry["updatedAt"]}
     return items
+
+
+def for_hosts(data):
+    """The index without the fields only the Mac uses: it goes in one ssh argument, whose size is limited."""
+    return dict(data, items={url: {k: v for k, v in i.items() if k not in ("account", "sessionId")}
+                             for url, i in data["items"].items()})
 
 
 def save_artifacts(update):
@@ -4278,12 +4284,12 @@ function filtered({id, rows, draw, controls, match, noun, order, group, bar}) {
   let limit = PAGE;
   function render() {
     const found = order(rows.filter(r => match(r, f)));
+    if (bar) tools.replaceChildren(...[bar(found, render)].flat(9).filter(Boolean));  // first: it may clear what the rows show
     let last;
     list.replaceChildren(...(found.length ? found.slice(0, limit).flatMap(r => {
       const head = group && group(r) !== last ? [h("li", {className: "group"}, last = group(r))] : [];
       return [...head, draw(r, render)];
     }) : [h("li", {className: "empty"}, rows.length ? "Nothing matches these filters." : `No ${noun} to show.`)]));
-    if (bar) tools.replaceChildren(...[bar(found, render)].flat(9).filter(Boolean));
     count.textContent = `${plural(found.length, noun)}${found.length < rows.length ? ` of ${rows.length}` : ""}`;
     more.hidden = found.length <= limit;
   }

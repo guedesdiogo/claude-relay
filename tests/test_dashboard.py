@@ -15,7 +15,7 @@ from test_watch import WatchHome, ended_turn, iso, limit_entry, reply_entry, req
 
 relay = load_module()
 DAY = 86400
-PASSIVE = ("ssh", "security", "claude", "osascript", "open", "pgrep", "launchctl", "ps", "pkill")
+PASSIVE = ("ssh", "security", "claude", "osascript", "open", "xdg-open", "pgrep", "launchctl", "ps", "pkill")
 
 
 def epoch(text):

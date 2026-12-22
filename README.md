@@ -36,6 +36,7 @@ account, so you can go from account A to B and back as often as you like.
 - [Automatic switching: watch](#automatic-switching-watch)
 - [SSH servers](#ssh-servers)
 - [Artifacts index](#artifacts-index)
+- [Dashboard](#dashboard)
 - [Commands](#commands)
 - [Settings](#settings)
 - [How it works](#how-it-works)
@@ -401,6 +402,38 @@ claude-relay artifacts shared --all genesis             # mark every artifact of
 
 ---
 
+## Dashboard
+
+```bash
+claude-relay dashboard --open                 # write the page and open it
+claude-relay dashboard --json                 # the same data, for a script
+claude-relay dashboard --export ~/relay.html  # a redacted copy, to read on another device
+```
+
+One page, `~/.config/claude-relay/dashboard.html`, says which account each session is on, what a new
+terminal would use, which sessions stopped on a limit and whether they went on, and lists the artifacts.
+It is a picture of the moment you ran the command: run it again to update it.
+
+It only reads files that are already on this machine. It starts no `claude`, contacts no host, reads no
+token and moves nothing, so it uses no tokens. The first run reads every Code-tab card, which can take a
+while with thousands of sessions; the next ones read only what changed.
+
+What it can and cannot know:
+
+- **Usage** comes only from the status line of `claude-relay run`. Claude Desktop does not report it, so
+  an account used only there shows "Usage unknown", which does not mean it is free. Each value has its age.
+- **The account of a session** is the one with its newest activity. When several accounts hold the same
+  copy, right after a move, it is the one signed in at the time ("likely"), or Unassigned.
+- **"Listed to resume"** says only that `watch` put the session in its resume list. It shows as resumed
+  after a later reply that is not an error.
+- **A session on a host** is read from Claude Desktop's local copy. When that copy is 10 minutes or more
+  behind, its state is unknown.
+
+The export leaves out titles, links, emails, paths and commands, and numbers the projects, hosts and
+artifacts. It keeps the account names you chose.
+
+---
+
 ## Commands
 
 | Command | What it does |
@@ -418,6 +451,7 @@ claude-relay artifacts shared --all genesis             # mark every artifact of
 | `claude-relay desktop [options]` | Move Code-tab sessions to the account Claude Desktop is signed into. |
 | `claude-relay watch [--once] [--interval S]` | Follow usage limits and Claude Desktop account switches (see above). |
 | `claude-relay artifacts [shared LINK \| shared --all NAME \| email NAME ADDRESS]` | Artifacts by owning account and whether they are shared (see [Artifacts index](#artifacts-index)). |
+| `claude-relay dashboard [--open \| --json \| --export PATH]` | One page with accounts, sessions and artifacts, only by reading (see [Dashboard](#dashboard)). |
 | `claude-relay service install/uninstall/status` | Run `watch` as a launchd agent (macOS). Log: `~/.config/claude-relay/watch.log`. |
 
 `claude-relay desktop` options:

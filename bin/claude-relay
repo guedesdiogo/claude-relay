@@ -3766,7 +3766,8 @@ def answered_since(name, state, threshold, evidence, now):
 
 def account_rows(cfg, state, emails, sessions, evidence, now):
     fresh = now - (number(state.get("desktop_at")) or 0) <= DESKTOP_FRESH
-    desktop = state.get("desktop")
+    desktop = state.get("desktop")  # an account's id when it had no name at `watch`'s last pass
+    current = desktop_key(cfg, desktop) if isinstance(desktop, str) else None
     following = choose_account(cfg, state, prefer=desktop_candidate(cfg, state))
     rows = []
     for a in cfg["accounts"]:
@@ -3777,7 +3778,7 @@ def account_rows(cfg, state, emails, sessions, evidence, now):
         measured = any(w["state"] == "measured" for w in windows.values())
         rows.append({
             "name": name, "configured": True, "linked": bool(a.get("desktop_account")),
-            "is_desktop": (fresh or None) if name == desktop else False,
+            "is_desktop": (fresh or None) if name == current else False,
             # A new terminal: plain `claude` follows Claude Desktop, spent or not, and `run` picks one itself.
             "is_shell": (fresh or None) if name == desktop and follows_desktop(cfg) else False,
             "is_next_run": name == following,
@@ -3786,7 +3787,7 @@ def account_rows(cfg, state, emails, sessions, evidence, now):
             "answered_at": utc(answered_since(name, state, cfg["threshold"], evidence, now)) if block else None,
             "windows": windows, "email": emails.get(name)})
     known = {r["name"] for r in rows}
-    current = account_label(cfg, desktop) if isinstance(desktop, str) and desktop not in known else None  # its id
+    current = account_label(cfg, current) if current and current not in known else None
     for name in sorted(({s["account"] for s in sessions if s["account"]} | ({current} if current else set())) - known):
         rows.append({"name": name, "configured": False, "linked": False,
                      "is_desktop": (fresh or None) if name == current else False,
@@ -3997,10 +3998,12 @@ def usage_entry(line):
 def merge_request(a, b):
     """Two reports of one request. Claude Code repeats the usage on each block, and the output grows until the
     last one. Anything else that differs is a conflict, which leaves the totals. In several sessions (a fork
-    copies its parent's lines), it belongs to the one whose id sorts first, whatever was read first."""
+    copies its parent's lines), it belongs to the one whose id sorts first, whatever was read first. Of copies
+    that differ only in `desktop`, the one that is not Claude Desktop's wins."""
     if a is None:
         return b
-    whose = min(a, b, key=lambda r: (r["session"], r["subagent"], r["host"] is None, r["host"] or "", r["project"] or ""))
+    whose = min(a, b, key=lambda r: (r["session"], r["subagent"], r["host"] is None, r["host"] or "", r["project"] or "",
+                                     r["desktop"]))
     same = all(a[k] == b[k] for k in ("model", "input", "cache_read", "cache_write"))
     return dict(whose, at=min(a["at"], b["at"]), output=max(a["output"], b["output"]),
                 activity=a["activity"] | b["activity"], conflict=int(a["conflict"] or b["conflict"] or not same))
@@ -4100,7 +4103,7 @@ def refresh_file(db, projects_root, item, cards):
     if agent and main == path:  # a host's: its session's copy is beside it
         parent = next((r["parent"] for reports in found.values() for r in reports if r["parent"]), path.stem)
         main = path.with_name(f"{parent}.jsonl")
-    subprocess_run = bool(found) and started_by_subprocess(main)
+    subprocess_run = started_by_subprocess(main)
     rows = []
     for rid, reports in found.items():
         merged = None
@@ -4118,6 +4121,8 @@ def refresh_file(db, projects_root, item, cards):
             r = merge_request(dict(zip(REQUEST_FIELDS, old)) if old else None, r)
             db.execute(f"INSERT OR REPLACE INTO requests ({', '.join(REQUEST_FIELDS)}) VALUES "
                        f"({', '.join('?' * len(REQUEST_FIELDS))})", [r[k] for k in REQUEST_FIELDS])
+        if ssh and not agent and subprocess_run:  # its subagents may have been read before this copy came
+            db.execute("UPDATE requests SET desktop = 0 WHERE session = ?", (session,))
         db.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?, ?, ?)",
                    (name, st.st_ino, st.st_size, st.st_mtime_ns, end, tail, without_id + more))
     return end - start
@@ -4153,8 +4158,8 @@ def cmd_observe_refresh():
         for n, item in enumerate(files, 1):
             try:
                 read = refresh_file(db, DEFAULT_PROJECTS, item, cards)
-            except OSError:
-                continue  # gone, or not readable: the next refresh tries again
+            except (OSError, ValueError, OverflowError):
+                continue  # gone, not readable or damaged: the next refresh tries again
             if read is not None:
                 changed, size = changed + 1, size + read
             if sys.stderr.isatty() and time.time() - shown > 1:
@@ -4167,10 +4172,11 @@ def cmd_observe_refresh():
             # The sign-in in force when the period starts stays, and so does the switch wait before it.
             db.execute("DELETE FROM signins WHERE at < (SELECT max(at) FROM signins WHERE at <= ?)", (since - MOVE_WAIT_CAP,))
             db.execute("DELETE FROM requests WHERE at < ?", (since,))
-            for session, in db.execute("SELECT DISTINCT session FROM requests WHERE host IS NULL").fetchall():
-                if session in cards:  # its card came after its transcript's copy
-                    db.execute("UPDATE requests SET host = ?, project = coalesce(?, project) WHERE session = ? AND host IS NULL",
-                               (cards[session]["host"], cards[session]["project"], session))
+            for session, host, project in db.execute("SELECT DISTINCT session, host, project FROM requests").fetchall():
+                card = cards.get(session)
+                if card and (host is None or card["project"] not in (None, project)):  # it came after the transcript
+                    db.execute("UPDATE requests SET host = coalesce(host, ?), project = coalesce(?, project) WHERE session = ?",
+                               (card["host"], card["project"], session))
             db.executemany("DELETE FROM files WHERE path = ?",
                            [(p,) for p, in db.execute("SELECT path FROM files").fetchall() if p not in names])
             db.execute("INSERT OR REPLACE INTO meta VALUES ('refreshed_at', ?)", (now,))
@@ -4760,14 +4766,17 @@ function overview() {
 /* Lists with filters: the controls stay, only the rows are drawn again. */
 const PAGE = 50;
 /* Drawing again removes the control in use, and the keyboard would lose its place. Each control says what it is in
-   data-key, so the new one gets the focus. Only for the keyboard does the page scroll to it. */
+   data-key, so the new one gets the focus, or the one now in its place when it left the rows shown. Only for the
+   keyboard does the page scroll to it. */
+const keyed = areas => areas.flatMap(a => [...a.querySelectorAll("[data-key]")]);
 function inUse(...areas) {
-  const c = document.activeElement;
-  return areas.some(a => a.contains(c)) && c.dataset.key ? {key: c.dataset.key, keyboard: c.matches(":focus-visible")} : null;
+  const c = document.activeElement, at = keyed(areas).indexOf(c);
+  return at < 0 ? null : {key: c.dataset.key, at, keyboard: c.matches(":focus-visible")};
 }
 function refocus(was, ...areas) {
-  const controls = was ? areas.flatMap(a => [...a.querySelectorAll("[data-key]")]) : [];
-  const again = controls.find(c => c.dataset.key === was.key) || controls[0];
+  if (!was) return;
+  const controls = keyed(areas);
+  const again = controls.find(c => c.dataset.key === was.key) || controls[Math.min(was.at, controls.length - 1)];
   if (again) again.focus({preventScroll: !was.keyboard});
 }
 function filtered({id, rows, draw, controls, match, noun, order, group, bar}) {
@@ -4780,7 +4789,9 @@ function filtered({id, rows, draw, controls, match, noun, order, group, bar}) {
     limit += PAGE;
     render();
     const next = more.hidden && [...list.children].filter(li => li.className !== "group")[row];
-    if (next) (next.querySelector("a,button,input") || more).focus();
+    if (!next) return;
+    next.tabIndex = -1;  // an exported row may have no control
+    (next.querySelector("a,button,input") || next).focus();
   }}, `Show ${PAGE} more`);
   let limit = PAGE;
   function render() {

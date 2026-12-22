@@ -4364,7 +4364,7 @@ def cmd_observe_report(args):
 
 def dashboard_snapshot(now):
     """Everything the dashboard shows, as plain data; docs/plans/2026-12-21-dashboard-and-history.md lists the
-    fields. A value that is not known is None."""
+    fields, and 2026-12-22-dashboard-timeline.md the two it added. A value that is not known is None."""
     sources = [source("config", CONFIG_FILE), source("state", STATE_FILE), source("resume list", RESUME_FILE),
                source("artifacts index", ARTIFACTS_FILE), source("Claude Desktop cards", DEFAULT_CARDS, folder=True),
                source("transcripts", DEFAULT_PROJECTS, folder=True)]
@@ -4794,12 +4794,16 @@ DASHBOARD_TEXTS = {
     "wait.host": ("No contact with {host}", "Sem contato com {host}"),
     "wait.host_step": ("watch last reached it {when}. Its sessions may be out of date.",
                        "Último contato do watch {when}. As sessões de lá podem estar desatualizadas."),
-    "wait.stopped": ({"one": "{n} session stopped on a limit and is in no resume list", "other": "{n} sessions stopped on a limit and are in no resume list"},
-                     {"one": "{n} sessão parou no limite, fora da lista de retomada", "other": "{n} sessões pararam no limite, fora da lista de retomada"}),
+    "wait.stopped": ({"one": "{n} session stopped on a limit and is in no resume list",
+                      "other": "{n} sessions stopped on a limit and are in no resume list"},
+                     {"one": "{n} sessão parou no limite, fora da lista de retomada",
+                      "other": "{n} sessões pararam no limite, fora da lista de retomada"}),
     "wait.stopped_step": ("Open each one in Claude Desktop and reply. A reply uses tokens.",
                           "Abra cada uma no Claude Desktop e responda. A resposta gasta tokens."),
-    "wait.listed": ({"one": "{n} session was listed to resume and has not replied", "other": "{n} sessions were listed to resume and have not replied"},
-                    {"one": "{n} sessão listada para retomar, sem resposta", "other": "{n} sessões listadas para retomar, sem resposta"}),
+    "wait.listed": ({"one": "{n} session was listed to resume and has not replied",
+                     "other": "{n} sessions were listed to resume and have not replied"},
+                    {"one": "{n} sessão listada para retomar, sem resposta",
+                     "other": "{n} sessões listadas para retomar, sem resposta"}),
     "wait.listed_step": ("Run the claude-relay-resume task in Claude Desktop, or reply in each one. Both use tokens.",
                          "Execute a tarefa claude-relay-resume no Claude Desktop, ou responda em cada uma. Os dois gastam "
                          "tokens."),
@@ -4824,7 +4828,8 @@ DASHBOARD_TEXTS = {
     "diary.stops_all": ("all of them replied after", "todas voltaram a responder"),
     "diary.stops_some": ("{n} of {total} replied after", "{n} de {total} voltaram a responder"),
     "diary.stale": ({"one": "{n} older stop not shown.", "other": "{n} older stops not shown."},
-                    {"one": "{n} parada mais antiga não aparece aqui.", "other": "{n} paradas mais antigas não aparecem aqui."}),
+                    {"one": "{n} parada mais antiga não aparece aqui.",
+                     "other": "{n} paradas mais antigas não aparecem aqui."}),
 
     # Each account, machine and source in detail
     "overview.accounts": ("Each account in detail", "Cada conta em detalhe"),
@@ -4888,8 +4893,10 @@ DASHBOARD_TEXTS = {
     "sessions.over_cap": ({"one": "{n} over the limit of {cap}", "other": "{n} over the limit of {cap}"},
                           {"one": "{n} além do limite de {cap}", "other": "{n} além do limite de {cap}"}),
     "sessions.left_out": ("Not listed: {list}.", "Fora da lista: {list}."),
-    "sessions.waiting": ({"zero": "Nothing waits for you", "one": "{n} session waits for you", "other": "{n} sessions wait for you"},
-                         {"zero": "Nada espera por você", "one": "{n} sessão espera por você", "other": "{n} sessões esperam por você"}),
+    "sessions.waiting": ({"zero": "Nothing waits for you", "one": "{n} session waits for you",
+                          "other": "{n} sessions wait for you"},
+                         {"zero": "Nada espera por você", "one": "{n} sessão espera por você",
+                          "other": "{n} sessões esperam por você"}),
     "sessions.running": ({"zero": "none running now", "one": "{n} running now", "other": "{n} running now"},
                          {"zero": "nenhuma rodando agora", "one": "{n} rodando agora", "other": "{n} rodando agora"}),
     "sessions.recent": ({"one": "{n} recent session.", "other": "{n} recent sessions."},
@@ -4957,7 +4964,8 @@ DASHBOARD_TEXTS = {
     "count.session": ({"one": "{n} session", "other": "{n} sessions"},
                       {"zero": "Nenhuma sessão", "one": "{n} sessão", "other": "{n} sessões"}),
     "count_of.session": ({"one": "{n} session of {total}", "other": "{n} sessions of {total}"},
-                         {"zero": "Nenhuma sessão, de um total de {total}", "one": "{n} sessão, de um total de {total}", "other": "{n} sessões, de um total de {total}"}),
+                         {"zero": "Nenhuma sessão, de um total de {total}", "one": "{n} sessão, de um total de {total}",
+                          "other": "{n} sessões, de um total de {total}"}),
     "none.session": ("No session to show.", "Nenhuma sessão para mostrar."),
     "none.artifact": ("No artifact to show.", "Nenhum artifact para mostrar."),
 
@@ -5011,13 +5019,19 @@ DASHBOARD_TEXTS = {
     "usage.unknown_machine": ("Unknown machine", "Máquina desconhecida"),
     "usage.limits": ("What this does not say", "O que estes números não dizem"),
     "usage.unassigned": ({"one": "{n} request with no known account.", "other": "{n} requests with no known account."},
-                         {"zero": "Nenhuma requisição sem conta conhecida.", "one": "{n} requisição sem conta conhecida.", "other": "{n} requisições sem conta conhecida."}),
-    "usage.conflicts": ({"one": "{n} request left out, because its copies did not agree.", "other": "{n} requests left out, because the copies of each did not agree."},
-                        {"one": "{n} requisição ficou de fora, porque as cópias dela não batem.", "other": "{n} requisições ficaram de fora, porque as cópias de cada uma não batem."}),
+                         {"zero": "Nenhuma requisição sem conta conhecida.", "one": "{n} requisição sem conta conhecida.",
+                          "other": "{n} requisições sem conta conhecida."}),
+    "usage.conflicts": ({"one": "{n} request left out, because its copies did not agree.",
+                         "other": "{n} requests left out, because the copies of each did not agree."},
+                        {"one": "{n} requisição ficou de fora, porque as cópias dela não batem.",
+                         "other": "{n} requisições ficaram de fora, porque as cópias de cada uma não batem."}),
     "usage.without_id": ({"one": "{n} line skipped, with no request id.", "other": "{n} lines skipped, with no request id."},
-                         {"one": "{n} linha ignorada, sem o id da requisição.", "other": "{n} linhas ignoradas, sem o id da requisição."}),
-    "usage.partial": ({"one": "{n} session with subagents that Claude Desktop did not copy to this machine.", "other": "{n} sessions with subagents that Claude Desktop did not copy to this machine."},
-                      {"one": "{n} sessão com subagentes que o Claude Desktop não copiou para esta máquina.", "other": "{n} sessões com subagentes que o Claude Desktop não copiou para esta máquina."}),
+                         {"one": "{n} linha ignorada, sem o id da requisição.",
+                          "other": "{n} linhas ignoradas, sem o id da requisição."}),
+    "usage.partial": ({"one": "{n} session with subagents that Claude Desktop did not copy to this machine.",
+                       "other": "{n} sessions with subagents that Claude Desktop did not copy to this machine."},
+                      {"one": "{n} sessão com subagentes que o Claude Desktop não copiou para esta máquina.",
+                       "other": "{n} sessões com subagentes que o Claude Desktop não copiou para esta máquina."}),
     "usage.before": ("{change} against the {period} before.", "{change} em relação ao período anterior, de {period}."),
     "usage.no_before": ("The history keeps 14 days, so there is nothing to compare it with.",
                         "O histórico guarda 14 dias, então não há com o que comparar."),
@@ -5316,6 +5330,8 @@ function t(key, values = {}, show = v => v) {
 }
 /* A sentence written in Python comes as its key and values, or as it is when it is not in the table. */
 const said = x => x && x.key ? t(x.key, x.values) : x;
+/* A name between `backquotes` is code. */
+const coded = text => text.split("`").map((part, i) => i % 2 ? h("code", {}, part) : part);
 
 /* Times: the data is in UTC, the page shows this browser's zone. A place on a board is measured from when the page was
    written (NOW); "in 3 days" is measured from the reader's clock, and age() keeps it right. */
@@ -6062,7 +6078,7 @@ function usage() {
   const unsaid = c => h("section", {}, h("h2", {}, t("usage.limits")), h("ul", {className: "found sub"},
     [...c.notes.map(said), t("usage.unassigned", {n: c.unassigned}), c.conflicts && t("usage.conflicts", {n: c.conflicts}),
       c.without_id && t("usage.without_id", {n: c.without_id}),
-      c.partial_sessions && t("usage.partial", {n: c.partial_sessions})].filter(Boolean).map(text => h("li", {}, text))));
+      c.partial_sessions && t("usage.partial", {n: c.partial_sessions})].filter(Boolean).map(text => h("li", {}, coded(text)))));
   const table = (all, rows) => {
     const open = box.querySelector("details[open]"), title = t("usage.table");
     const first = h("tr", {}, h("th", {scope: "col"}, t("usage.until")), all.map((_, i) => h("th", {scope: "col"}, day(end(i)))));

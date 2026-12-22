@@ -116,7 +116,7 @@ and activities, and with no other query to keep in step.
 ## Risks and rollback
 
 - **More code in one file:** the script goes from 33.5 to 59 KB and the style from 6.2 to 20.5 KB. The program goes from
-  299 to 350 KB.
+  299 to 351 KB.
 - **A state the mockups never had.** The homes in the verification reach each one.
 - **Rollback:** install the previous version. It ignores what the new page saved.
 

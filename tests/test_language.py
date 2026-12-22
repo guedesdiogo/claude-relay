@@ -12,7 +12,8 @@ import test_dashboard
 from test_dashboard import DAY, DashboardCase, relay
 
 TEXTS = relay.DASHBOARD_TEXTS
-JS = re.sub(r"/\*.*?\*/", "", relay.DASHBOARD_JS, flags=re.S)  # its comments show how to use t()
+ICONS = re.search(r"^const ICONS = \{\n(.*?)^\};\n", relay.DASHBOARD_JS, re.S | re.M)
+JS = re.sub(r"/\*.*?\*/", "", relay.DASHBOARD_JS.replace(ICONS.group(), ""), flags=re.S)  # its comments show how to use t()
 FORMS = {"zero", "one", "other"}
 
 # The keys that end in a value: t(`state.${s.state}`). Each prefix with every value the program can give it.
@@ -25,15 +26,15 @@ VALUES = {
     "why.": ("no_transcript", "copy_behind", "listed", "limit", "turn", "ended", "silent"),
     "confidence.": ("observed", "inferred", "unassigned"),
     "handoff.": ("waiting", "scheduled", "resumed"),
-    "status.": ("blocked", "available", "unknown"),
-    "access.": tuple(dict.fromkeys(relay.ACCESS_STATES + relay.TO_SHARE)),
+    "status.": ("available", "unknown"),
+    "access.": tuple(dict.fromkeys(relay.ACCESS_STATES + relay.TO_SHARE)) + ("shared",),
     "window.": tuple(key for key, _ in relay.WINDOWS),
     "source.": ("config", "state", "resume list", "artifacts index", "Claude Desktop cards", "transcripts"),
     "read.": ("ok", "missing", "unreadable"),
-    "none.": ("session", "artifact"),
-    "count.": ("session", "artifact"),
-    "count_of.": ("session", "artifact"),
+    "place.": ("pinned", "waiting", "running"),
+    "list.": ("account", "project", "host"),
     "measure.": relay.COUNTS,
+    "total.": relay.COUNTS,
     "group.": ("account", "project", "model", "host", "activity", "origin"),
     "origin.": ("session", "subagent"),
     "activity.": relay.ACTIVITIES + ("reply",),
@@ -42,12 +43,16 @@ SAID = ("block.", "detail.", "note.")  # the keys page_data gives, which the scr
 
 # Every literal of the script that has a space or starts with a capital letter and is no text to translate.
 NOT_TEXTS = {
-    "<commands>": {"claude-relay service status", "claude-relay desktop --list", "claude-relay accounts add <name>",
+    "<commands>": {"claude-relay service status", "claude-relay accounts add <name>", "claude-relay accounts add ",
                    "claude-relay reset ", "claude-relay run", "claude-relay observe refresh", "claude-relay dashboard --open",
-                   "claude-relay artifacts access ", " --to ", " --state ", "pick ", "pin "},
+                   "claude-relay artifacts access ", " --to ", " --state "},
     "<product names>": {"Claude Desktop", " · claude-relay"},
-    "<class names and attributes>": {"use strict", "pill ", "card batch", "muted intro", "small muted", "small muted more",
-                                     "small muted window", "noopener noreferrer"},
+    "<what a control is, in data-key>": {"all ", "any day", "block ", "day ", "from ", "group ", "more ", "open ", "pick ", "pin ",
+                                         "record it", "see ", "to ", "[data-key]:enabled, a[data-key]"},
+    "<class names, attributes and forms>": {
+        "use strict", "NFD", "noopener noreferrer", "back ", "badge ", "block before", "board days", "board give", "board lanes",
+        "board parts", "btn ", "btn ghost", "btn main", "btn more", "found sub", "icon ", "key ", "panel batch",
+        "panel batch still", "part ticks", "part whole"},
 }
 
 
@@ -131,6 +136,13 @@ class TableTests(unittest.TestCase):
         found = {text for text in literals(JS) if re.search(r"[A-Za-z]", text) and (" " in text or text[0].isupper())}
         self.assertEqual(found - known, set())
         self.assertEqual(known - found, set())  # the list has nothing that is gone
+
+    def test_the_drawings_hold_only_paths(self):
+        drawings = re.findall(r'(\w+): "([^"]+)"', ICONS.group(1))
+        self.assertGreater(len(drawings), 10)
+        self.assertEqual(re.sub(r'\w+: "[^"]+",?', "", ICONS.group(1)).strip(), "")
+        for name, path in drawings:
+            self.assertRegex(path, r"^M[MmLlHhVvAaCcSsZz0-9 .-]+$", name)
 
 
 class SentenceTests(DashboardCase):

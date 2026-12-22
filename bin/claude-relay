@@ -3495,6 +3495,7 @@ SESSION_CAP = 300
 ATTENTION_DAYS = 7         # an older stop is history, not something to do
 COPY_LAG = 600             # a host session whose local copy is this far behind its card has no known state
 RESUME_GRACE = 600         # a listed session with no reply after this did not resume on its own
+MARK_GRACE = 600           # a request sent before its account hit the limit may still be answered this long after
 DASHBOARD_FIELDS = CARD_FIELDS + ("isArchived", "isStarred", "model", "effort", "originCwd", "cwd",
                                   "subagentsTruncatedFor")
 
@@ -3636,7 +3637,9 @@ def transcript_evidence(path, agents, now):
     last = max(map(entry_time, entries), default=0)
     if not last:
         return None
-    replies = [e for e in entries if e.get("type") == "assistant"]
+    # Claude Code adds lines of its own, such as "No response requested." when a session is opened again.
+    replies = [e for e in entries if e.get("type") == "assistant" and (e.get("isApiErrorMessage") or not (
+        isinstance(e.get("message"), dict) and e["message"].get("model") == "<synthetic>"))]
     agent = max((agents.get(k, (0, None)) for k in (path.with_suffix(""), path.parent)), key=lambda a: a[0])
     active = last
     if agent[0] >= now - TURN_IDLE:  # the file may be rewritten long after its last line
@@ -3698,7 +3701,20 @@ def account_label(cfg, account):
     return name if find_account(cfg, name) or not name else f"unlinked {name[:8]}"
 
 
-def account_rows(cfg, state, emails, sessions, now):
+def answered_since(name, state, threshold, evidence, now):
+    """When `name` last answered a session although a mark says it is at its limit; None when nothing shows that.
+    The mark is not touched: `run` and `watch` go by it until it ends or `reset` clears it."""
+    since = number(mark_since(state["exhausted"].get(name)))
+    if not since or account_block(name, {"usage": state["usage"]}, threshold, now):
+        return None  # the measured usage blocks it too
+    mine = [e for e in evidence.values() if e and e["account"] == name]
+    # A mark keeps its first `since` when another session stops on the same window later.
+    stopped = max([since] + [e["limited"] for e in mine if e["limited"]])
+    reply = max((e["reply"] for e in mine if e["reply"] and e["observed"]), default=0)
+    return reply if reply > stopped + MARK_GRACE else None
+
+
+def account_rows(cfg, state, emails, sessions, evidence, now):
     fresh = now - (number(state.get("desktop_at")) or 0) <= DESKTOP_FRESH
     desktop = state.get("desktop")
     following = choose_account(cfg, state, prefer=desktop_candidate(cfg, state))
@@ -3717,6 +3733,7 @@ def account_rows(cfg, state, emails, sessions, now):
             "is_next_run": name == following,
             "status": "blocked" if block else "available" if measured else "unknown",
             "reason": block[0] if block else None, "until": utc(block[1]) if block else None,
+            "answered_at": utc(answered_since(name, state, cfg["threshold"], evidence, now)) if block else None,
             "windows": windows, "email": emails.get(name)})
     known = {r["name"] for r in rows}
     current = account_label(cfg, desktop) if isinstance(desktop, str) and desktop not in known else None  # its id
@@ -3724,7 +3741,7 @@ def account_rows(cfg, state, emails, sessions, now):
         rows.append({"name": name, "configured": False, "linked": False,
                      "is_desktop": (fresh or None) if name == current else False,
                      "is_shell": False, "is_next_run": False, "status": "unknown", "reason": None, "until": None,
-                     "windows": {key: usage_window({}, key, now) for key, _ in WINDOWS}, "email": None})
+                     "answered_at": None, "windows": {key: usage_window({}, key, now) for key, _ in WINDOWS}, "email": None})
     for r in rows:
         mine = [s for s in sessions if s["account"] == r["name"]]
         r["sessions"] = {st: n for st in SESSION_STATES for n in [sum(s["state"] == st for s in mine)] if n}
@@ -3770,6 +3787,8 @@ def session_rows(cfg, history, sessions, runs, transcripts, agents, resume, keep
         rows.append(dict({"id": sid, "short": cli[:8] or None, "host": host or "local", "state": state,
                           "state_reason": reason, "last_activity_at": utc(max(last, seen["last"] if seen else 0)),
                           "evidence_at": utc(seen["last"]) if seen else None}, **more))
+        if seen:
+            seen.update(account=rows[-1]["account"], observed=rows[-1]["account_confidence"] == "observed")
         return seen
 
     for last, sid, cli, s in chosen[:SESSION_CAP]:
@@ -3819,7 +3838,7 @@ def attention_rows(accounts, hosts, sessions, handoffs, warnings, now):
     """What asks for the operator, the most blocking first. Each is a kind and what it is about."""
     out = [{"kind": "watch_stale"} for w in warnings if w["code"] == "watch_stale"]
     out += [{"kind": "account_blocked", "account": a["name"]} for a in accounts
-            if a["is_desktop"] and a["status"] == "blocked"]
+            if a["is_desktop"] and a["status"] == "blocked" and not a["answered_at"]]
     out += [{"kind": "host_unreachable", "host": h["name"]} for h in hosts if h["reachable"] is False]
     state = {s["id"]: s["state"] for s in sessions}
     for h in handoffs:
@@ -4272,7 +4291,7 @@ def dashboard_snapshot(now):
     by_cli = {str(s["card"].get("cliSessionId") or "").lower(): sid for sid, s in logical.items()
               if not s["archived"]}
     handoffs = handoff_rows(cfg, pending, resume, by_cli, evidence, now)
-    accounts = account_rows(cfg, state, arts["emails"], sessions, now)
+    accounts = account_rows(cfg, state, arts["emails"], sessions, evidence, now)
     hosts = host_rows(cfg, watch, sessions, now)
     access = None
     if DEFAULT_CARDS.is_dir():  # elsewhere there is nothing to say: the records live where the accounts change
@@ -4354,7 +4373,7 @@ def redacted(snap):
     out["export"] = True
     out["sources"] = [pick(s, "name", "status", "observed_at") for s in snap["sources"]]
     out["accounts"] = [pick(a, "name", "configured", "linked", "is_desktop", "is_shell", "is_next_run", "status", "reason",
-                            "until", "windows", "sessions", "last_active_at") for a in snap["accounts"]]
+                            "until", "answered_at", "windows", "sessions", "last_active_at") for a in snap["accounts"]]
     out["sessions"] = [dict(pick(s, "short", "origin", "state", "state_reason", "last_activity_at", "evidence_at",
                                  "account", "account_confidence", "model", "effort", "starred", "artifacts"),
                             id=ids[s["id"]], title=None, project=projects.get(s["project"]), host=hosts[s["host"]])
@@ -4637,6 +4656,7 @@ function usageWindow(key, w) {
 
 function accountCard(a) {
   const status = {blocked: ["bad", "✕", "Blocked"], available: ["ok", "✓", "Available"], unknown: ["", "?", "Usage unknown"]}[a.status];
+  const marked = a.status === "blocked" && a.answered_at;
   const roles = [];
   if (a.is_desktop) roles.push("Claude Desktop is on this account.");
   if (a.is_desktop === null) roles.push("Claude Desktop was on this account when watch last reported.");
@@ -4645,10 +4665,13 @@ function accountCard(a) {
   if (!a.configured) roles.push("Not linked to a claude-relay account.");
   const counts = Object.entries(a.sessions).map(([k, n]) => `${n} ${STATES[k][2].toLowerCase()}`).join(", ");
   return h("li", {className: "card"},
-    h("div", {className: "row"}, h("h3", {}, a.name), pill(...status)),
+    h("div", {className: "row"}, h("h3", {}, a.name), pill(...marked ? ["warn", "!", "Marked blocked"] : status)),
     a.email ? h("p", {className: "small muted"}, a.email) : null,
     roles.map(r => h("p", {className: "roles"}, r)),
     a.status === "blocked" ? h("p", {className: "roles"}, `Reason: ${a.reason || "at its limit"}.`, a.until ? [" Free ", when(a.until), "."] : null) : null,
+    marked ? h("p", {className: "roles"}, "But it answered a session ", when(a.answered_at),
+      ". claude-relay run and watch go by the mark until it ends or is cleared.") : null,
+    marked ? command(`claude-relay reset ${quote(a.name)}`) : null,
     a.configured ? Object.entries(a.windows).map(([k, w]) => usageWindow(k, w)) : null,
     h("p", {className: "small muted window"}, counts ? `Sessions: ${counts}.` : "No recent session."));
 }

@@ -122,6 +122,56 @@ class AccountTests(DashboardCase):
         self.assertEqual(acc["spare"]["windows"]["seven_day"]["state"], "never")
         self.assertEqual(self.h.called(), [])  # the store is the Keychain: no token was asked for
 
+    def limited(self, *sessions):
+        """The snapshot's `work` account and attention: Claude Desktop is on it, marked at its weekly limit two days
+        ago. `sessions`: (card's account, cliSessionId, age, transcript)."""
+        self.h.config("work", "home")
+        self.h.watch_state("work", exhausted={"work": {"until": self.now + DAY, "reason": "hit its weekly limit",
+                                                       "since": self.now - 2 * DAY}})
+        for account, cli, age, entries in sessions:
+            self.h.session(account, cli, age=age)
+            self.h.transcript(cli, entries, age=age)
+        before = (self.h.relay_home / "state.json").read_bytes()
+        snap = self.h.snapshot()
+        self.assertEqual((self.h.relay_home / "state.json").read_bytes(), before)
+        acc = {a["name"]: a for a in snap["accounts"]}
+        # Only the page knows better: `run` still skips the account while the mark holds.
+        self.assertEqual((acc["work"]["status"], acc["home"]["is_next_run"]), ("blocked", True))
+        return acc["work"]["answered_at"], "account_blocked" in [a["kind"] for a in snap["attention"]]
+
+    def test_a_reply_after_the_mark_shows_the_account_still_answers(self):
+        answered, asks = self.limited(("work", "s1", 60, ended_turn(self.now - 60)))
+        self.assertAlmostEqual(epoch(answered), self.now - 62, delta=1)  # the reply, not the end of its turn
+        self.assertFalse(asks)
+
+    def test_a_mark_stands_without_a_reply_that_proves_otherwise(self):
+        n = self.now
+        limit = limit_entry(n - 300, int(n + DAY))
+        said = dict(reply_entry(n - 60), message={"model": "<synthetic>", "content": "No response requested."})
+        for name, sessions in {
+            "no session": [],
+            "a reply from before it": [("work", "s1", 3 * DAY, ended_turn(n - 3 * DAY))],
+            "one already on its way": [("work", "s1", 2 * DAY - 30, ended_turn(n - 2 * DAY + 30))],
+            "stopped again on the same window": [("work", "s1", 3600, ended_turn(n - 3600)), ("work", "s2", 300, [limit])],
+            "Claude Code's own line": [("work", "s1", 60, [limit, user_entry(n - 90), said])],
+            "an account that is only inferred": [("work", "s1", 60, ended_turn(n - 60)), ("home", "s1", 60, ended_turn(n - 60))],
+        }.items():
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                self.assertEqual(self.limited(*sessions), (None, True))
+
+    def test_a_window_at_the_threshold_blocks_whatever_answered(self):
+        self.h.config("work")
+        self.h.watch_state("work", exhausted={"work": {"until": self.now + DAY, "since": self.now - 2 * DAY}},
+                           usage={"work": {"updated": self.now - 60, "seven_day": {
+                               "used": 97.0, "resets_at": int(self.now + DAY), "at": self.now - 60}}})
+        self.h.session("work", "s1", age=60)
+        self.h.transcript("s1", ended_turn(self.now - 60), age=60)
+        snap = self.h.snapshot()
+        self.assertIsNone(snap["accounts"][0]["answered_at"])
+        self.assertIn("account_blocked", [a["kind"] for a in snap["attention"]])
+
     def test_a_stopped_watch_makes_the_desktop_account_unknown(self):
         self.h.config("work", "home")
         self.h.watch_state("work", desktop_at=self.now - 3 * 3600)

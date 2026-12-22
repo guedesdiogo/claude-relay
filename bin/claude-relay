@@ -3931,7 +3931,7 @@ def merge_request(a, b):
     copies its parent's lines), it belongs to the one whose id sorts first, whatever was read first."""
     if a is None:
         return b
-    whose = min(a, b, key=lambda r: (r["session"], r["subagent"], r["project"] or "", r["host"] or ""))
+    whose = min(a, b, key=lambda r: (r["session"], r["subagent"], r["host"] is None, r["host"] or "", r["project"] or ""))
     same = all(a[k] == b[k] for k in ("model", "input", "cache_read", "cache_write"))
     return dict(whose, at=min(a["at"], b["at"]), output=max(a["output"], b["output"]),
                 activity=a["activity"] | b["activity"], conflict=int(a["conflict"] or b["conflict"] or not same))
@@ -4028,6 +4028,9 @@ def refresh_file(db, projects_root, item, cards):
         end, more = read_requests(f, start, found)
         tail = tail_hash(f, end)
     main = path.parent.parent.with_suffix(".jsonl") if path.parent.name == "subagents" else path
+    if agent and main == path:  # a host's: its session's copy is beside it
+        parent = next((r["parent"] for reports in found.values() for r in reports if r["parent"]), path.stem)
+        main = path.with_name(f"{parent}.jsonl")
     subprocess_run = bool(found) and started_by_subprocess(main)
     rows = []
     for rid, reports in found.items():
@@ -4095,6 +4098,10 @@ def cmd_observe_refresh():
             # The sign-in in force when the period starts stays, and so does the switch wait before it.
             db.execute("DELETE FROM signins WHERE at < (SELECT max(at) FROM signins WHERE at <= ?)", (since - MOVE_WAIT_CAP,))
             db.execute("DELETE FROM requests WHERE at < ?", (since,))
+            for session, in db.execute("SELECT DISTINCT session FROM requests WHERE host IS NULL").fetchall():
+                if session in cards:  # its card came after its transcript's copy
+                    db.execute("UPDATE requests SET host = ?, project = coalesce(?, project) WHERE session = ? AND host IS NULL",
+                               (cards[session]["host"], cards[session]["project"], session))
             db.executemany("DELETE FROM files WHERE path = ?",
                            [(p,) for p, in db.execute("SELECT path FROM files").fetchall() if p not in names])
             db.execute("INSERT OR REPLACE INTO meta VALUES ('refreshed_at', ?)", (now,))

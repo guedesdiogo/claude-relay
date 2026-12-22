@@ -187,6 +187,19 @@ class GroupTests(HistoryCase):
         self.assertEqual({r[1] for r in self.rows().values()}, {"r1", "r9", "s1", "s3"})
         self.assertEqual(self.report()["coverage"]["partial_sessions"], 1)
 
+    def test_a_host_subagent_of_a_subprocess_is_not_claude_desktops(self):
+        t = self.now - HOUR
+        self.put("ssh-1/r1.jsonl", {"type": "derived-from", "sessions": [{"via": "subprocess"}]}, line("a", t))
+        self.put("ssh-1/agent-1.jsonl", line("b", t, session="r1"))
+        self.assertEqual(self.by("account"), {None: 2})
+
+    def test_a_card_that_comes_later_says_the_host_and_the_project(self):
+        self.put("ssh-1/r1.jsonl", line("a", self.now - HOUR))
+        self.assertEqual(self.by("host"), {None: 1})
+        self.h.session("home", "r1", sshConfig={"sshHost": "devbox"}, originCwd="/srv/api")
+        self.put("ssh-1/r1.jsonl", line("b", self.now - HOUR), mode="a")
+        self.assertEqual((self.by("host"), self.by("project")), ({"devbox": 2}, {"api": 2}))
+
     def test_each_request_has_one_activity(self):
         cases = {"test": [("Bash", "cd x && python3 -m unittest discover"), "Edit"], "edit": ["Read", "Edit"], "agent": ["Agent", "Read"],
                  "shell": [("Bash", "ls -la testing"), "Read"], "web": ["WebSearch"], "mcp": ["mcp__x__y"], "read": ["Grep"],

@@ -67,7 +67,7 @@ New files in claude-relay's folder, all 0600:
 
 `cards-index.json` is `{"version": 1, "cards": {<path under the cards folder>: [[mtime_ns, ctime_ns, size],
 <card>]}}`. Another version, or a file that cannot be read, is an empty cache. The version goes up when the
-kept fields change: `sessionId`, `cliSessionId`, `title`, `lastActivityAt`, `latestUserFrameAt`, `isArchived`,
+kept fields change (slice B adds `subagentsTruncatedFor` and makes it 2): `sessionId`, `cliSessionId`, `title`, `lastActivityAt`, `latestUserFrameAt`, `isArchived`,
 `isStarred`, `model`, `effort`, `originCwd`, `cwd`, `sshHost` (from `sshConfig`, never the key's path) and the
 links in `publishedArtifacts`.
 
@@ -107,7 +107,7 @@ Times are UTC, ISO 8601; the page shows them in local time. Unknown is null, nev
 | `artifacts[]` | newest first: `url`, `title`, `owner`, `updated_at`, `shared_at`, `sessions`, `open`; in C also `access` (`{account name: state}`) | A, C |
 | `artifact_counts` | `total`, `pending` (never marked shared); in C also `by_destination` | A, C |
 | `attention[]` | `kind` and what it is about, the most blocking first | A |
-| `usage`, `usage_coverage` | null until B; then the report below for 1, 7 and 14 days, and its coverage | B |
+| `usage`, `usage_coverage` | null until B, and while there is no history; then the reports below for 1, 7 and 14 days, and `refreshed_at` with the number of transcripts | B |
 | `warnings[]` | `code` and `detail`: `source_unreadable`, `watch_stale`, `index_not_saved`; in C `access_unreadable`; in B `history_unavailable` | A, C, B |
 
 **Accounts**
@@ -225,8 +225,10 @@ The state shown is the first line that applies:
 
 ```sql
 PRAGMA user_version = 1;
+CREATE TABLE meta (key TEXT PRIMARY KEY, value REAL);  -- refreshed_at
 CREATE TABLE signins (at REAL PRIMARY KEY, account TEXT NOT NULL);
-CREATE TABLE files (path TEXT PRIMARY KEY, inode INTEGER, offset INTEGER, tail TEXT);
+CREATE TABLE files (path TEXT PRIMARY KEY, inode INTEGER, size INTEGER, mtime INTEGER, offset INTEGER, tail TEXT,
+                    without_id INTEGER);
 CREATE TABLE requests (
   id TEXT PRIMARY KEY, at REAL NOT NULL, session TEXT NOT NULL, subagent INTEGER NOT NULL, desktop INTEGER NOT NULL,
   host TEXT, project TEXT, model TEXT, input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER,
@@ -238,7 +240,8 @@ CREATE INDEX requests_at ON requests (at);
 does. The dashboard and `observe report` read the database as it is and show its age.
 
 - **Cursor.** `offset` is the end of the last complete line read. `tail` is the SHA-256 of the 256 bytes before it.
-  When the inode, the size or the tail does not fit, the file is read from the start, which changes nothing.
+  A file with the same inode, size and mtime is skipped. When the inode, the size or the tail does not fit, it is
+  read from the start, which changes nothing that was already counted.
   Each file's rows and cursor are one transaction, so an interrupted or a second refresh is harmless.
 - **Which lines.** `type: assistant`, with `usage` and a real model (`<synthetic>` is Claude Code's own error
   text). The key is `requestId`, else `message.id`; a line with neither is skipped and counted.

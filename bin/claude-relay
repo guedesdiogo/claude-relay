@@ -22,6 +22,7 @@ Use several Claude subscriptions as one, without losing your sessions.
                                    `watch` in artifacts.html) and mark them shared.
   claude-relay dashboard           Write a page with the accounts, sessions and artifacts, only from files
                                    already on this machine.
+  claude-relay observe ...         Count the tokens in this machine's transcripts (refresh, report).
   claude-relay config ...          Show or change settings (threshold, continue prompt...).
 
 The `desktop` command is a macOS port of restore-code-tab-sessions.ps1 from
@@ -84,6 +85,7 @@ ARTIFACTS_FILE = RELAY_HOME / "artifacts.json"
 ARTIFACTS_HTML = RELAY_HOME / "artifacts.html"
 ACCESS_FILE = RELAY_HOME / "artifact-access.json"  # the owner's records: nothing can rebuild it
 DASHBOARD_HTML = RELAY_HOME / "dashboard.html"
+HISTORY_DB = RELAY_HOME / "history.sqlite3"
 CARDS_INDEX = RELAY_HOME / "cards-index.json"  # the dashboard's cache; it can be deleted
 CLAUDE_ENV = RELAY_HOME / "claude.env"  # sourced by the shell startup files: `claude` there follows Claude Desktop
 KEYCHAIN_SERVICE = "claude-relay"
@@ -3487,13 +3489,14 @@ def internal_import():
 # ---------------------------------------------------------------------------
 # Nothing here may start `claude`, reach a host, read a token or a login, or write to a file it does not own.
 SNAPSHOT_SCHEMA = 1
-CARDS_INDEX_VERSION = 1
+CARDS_INDEX_VERSION = 2  # goes up when DASHBOARD_FIELDS changes
 SESSION_DAYS = 14          # sessions active since then get a row
 SESSION_CAP = 300
 ATTENTION_DAYS = 7         # an older stop is history, not something to do
 COPY_LAG = 600             # a host session whose local copy is this far behind its card has no known state
 RESUME_GRACE = 600         # a listed session with no reply after this did not resume on its own
-DASHBOARD_FIELDS = CARD_FIELDS + ("isArchived", "isStarred", "model", "effort", "originCwd", "cwd")
+DASHBOARD_FIELDS = CARD_FIELDS + ("isArchived", "isStarred", "model", "effort", "originCwd", "cwd",
+                                  "subagentsTruncatedFor")
 
 
 def number(value):
@@ -3845,6 +3848,395 @@ def host_rows(cfg, watch, sessions, now):
     return rows
 
 
+# ---------------------------------------------------------------------------
+# `claude-relay observe`: token counts by request, read from the transcripts on this machine
+# ---------------------------------------------------------------------------
+HISTORY_VERSION = 1
+HISTORY_DAYS = 14
+HISTORY_SCHEMA = """
+CREATE TABLE meta (key TEXT PRIMARY KEY, value REAL);
+CREATE TABLE signins (at REAL PRIMARY KEY, account TEXT NOT NULL);
+CREATE TABLE files (path TEXT PRIMARY KEY, inode INTEGER, size INTEGER, mtime INTEGER, offset INTEGER, tail TEXT,
+                    without_id INTEGER);
+CREATE TABLE requests (
+  id TEXT PRIMARY KEY, at REAL NOT NULL, session TEXT NOT NULL, subagent INTEGER NOT NULL, desktop INTEGER NOT NULL,
+  host TEXT, project TEXT, model TEXT, input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER,
+  activity INTEGER NOT NULL, conflict INTEGER NOT NULL);
+CREATE INDEX requests_at ON requests (at);
+"""
+REQUEST_FIELDS = ("id", "at", "session", "subagent", "desktop", "host", "project", "model", "input", "output",
+                  "cache_read", "cache_write", "activity", "conflict")
+COUNTS = ("requests", "input", "output", "cache_read", "cache_write")
+CURSOR_TAIL = 256       # bytes before the cursor that say whether the file is still the same one
+READ_CHUNK = 8 << 20
+
+# A request counts in the first of these that it did; `reply` is one that called no tool.
+ACTIVITIES = ("test", "edit", "agent", "shell", "web", "mcp", "read", "other")
+TOOL_ACTIVITY = {"Edit": "edit", "Write": "edit", "NotebookEdit": "edit", "MultiEdit": "edit", "Agent": "agent",
+                 "Task": "agent", "Workflow": "agent", "WebFetch": "web", "WebSearch": "web", "Read": "read",
+                 "Grep": "read", "Glob": "read"}
+CHECK_WORDS = r"(?:test|tests|lint|check|typecheck|type-check|tsc|build|vet|clippy)"
+CHECK_RE = re.compile(
+    r"(?:\w+=\S*\s+)*(?:(?:npx|bunx|uvx|time|rtk|(?:uv|poetry|pipenv) run|pnpm exec)\s+)*(?:"
+    r"(?:pytest|tox|nox|jest|vitest|mocha|eslint|ruff|mypy|pyright|tsc|flake8|shellcheck|rubocop|rspec|ctest|phpunit|biome)\b"
+    r"|python[\d.]*\s+(?:-\w+\s+)*-m\s+(?:unittest|pytest|mypy|ruff|tox)\b"
+    r"|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?" + CHECK_WORDS + r"(?:[:\s]|$)"
+    r"|(?:cargo|go|swift|dotnet|mvn|gradle|\./gradlew|xcodebuild|make|just|deno)\s+(?:\S+\s+)*?" + CHECK_WORDS + r"(?:\s|$))")
+
+
+def is_check(command):
+    """Whether a shell command runs a test, lint, type-check or build tool. Only the answer is kept."""
+    return any(CHECK_RE.match(part.strip()) for part in re.split(r"&&|\|\||[;|&\n()]", command[:2000]))
+
+
+def activity_mask(content):
+    mask = 0
+    for block in content if isinstance(content, list) else ():
+        if not (isinstance(block, dict) and block.get("type") == "tool_use"):
+            continue
+        name = str(block.get("name") or "")
+        if name in ("Bash", "PowerShell"):
+            command = block["input"].get("command") if isinstance(block.get("input"), dict) else None
+            kind = "test" if isinstance(command, str) and is_check(command) else "shell"
+        else:
+            kind = "mcp" if name.startswith("mcp__") else TOOL_ACTIVITY.get(name, "other")
+        mask |= 1 << ACTIVITIES.index(kind)
+    return mask
+
+
+def usage_entry(line):
+    """The request a transcript line reports, as a dict of REQUEST_FIELDS without where it came from; None for
+    any other line. `id` is None when the line does not say which request it is."""
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return None
+    msg = e.get("message") if isinstance(e, dict) and e.get("type") == "assistant" else None
+    if not (isinstance(msg, dict) and isinstance(msg.get("usage"), dict)) or msg.get("model") in (None, "<synthetic>"):
+        return None
+    at, usage = entry_time(e), msg["usage"]
+    if not at:
+        return None
+    counts = {k: int(number(usage.get(name)) or 0) for k, name in (
+        ("input", "input_tokens"), ("output", "output_tokens"), ("cache_read", "cache_read_input_tokens"),
+        ("cache_write", "cache_creation_input_tokens"))}
+    return dict(counts, id=e.get("requestId") or msg.get("id"), at=at, model=str(msg["model"]), conflict=0,
+                activity=activity_mask(msg.get("content")), desktop=int(e.get("entrypoint") == "claude-desktop"),
+                cwd=e.get("cwd"), parent=e.get("sessionId"))
+
+
+def merge_request(a, b):
+    """Two reports of one request. Claude Code repeats the usage on each block, and the output grows until the
+    last one. Anything else that differs is a conflict, which leaves the totals. In several sessions (a fork
+    copies its parent's lines), it belongs to the one whose id sorts first, whatever was read first."""
+    if a is None:
+        return b
+    whose = min(a, b, key=lambda r: (r["session"], r["subagent"], r["host"] is None, r["host"] or "", r["project"] or ""))
+    same = all(a[k] == b[k] for k in ("model", "input", "cache_read", "cache_write"))
+    return dict(whose, at=min(a["at"], b["at"]), output=max(a["output"], b["output"]),
+                activity=a["activity"] | b["activity"], conflict=int(a["conflict"] or b["conflict"] or not same))
+
+
+def open_history(write=False):
+    """(connection, None), or (None, why). Reading never creates or changes the file; `why` is "" when there is
+    none yet. sqlite3 is imported here because this file also runs on hosts whose Python may not have it."""
+    try:
+        import sqlite3
+    except ImportError:
+        return None, "this Python has no sqlite3"
+    if not HISTORY_DB.exists() and not write:
+        return None, ""
+    db = None
+    try:
+        if write:
+            HISTORY_DB.parent.mkdir(parents=True, exist_ok=True)
+            os.close(os.open(HISTORY_DB, os.O_CREAT | os.O_RDWR, 0o600))
+        db = sqlite3.connect(HISTORY_DB.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True, timeout=15)
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0 and write and not db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
+            db.executescript(f"BEGIN IMMEDIATE;{HISTORY_SCHEMA}PRAGMA user_version = {HISTORY_VERSION};COMMIT;")
+        elif version != HISTORY_VERSION:
+            db.close()
+            return None, f"{home_path(HISTORY_DB)} is from another version of {PROG} (format {version})"
+        return db, None
+    except (OSError, sqlite3.Error) as e:
+        if db:
+            db.close()
+        return None, f"{home_path(HISTORY_DB)} cannot be used: {e}"
+
+
+def history_files(projects_root, since):
+    """[(path, session, subagent, on a host)] for the transcripts changed after `since`. `session` is None for a
+    host's subagent, whose lines name the parent."""
+    out = []
+    for path in projects_root.glob("*/*.jsonl"):
+        ssh, agent = path.parent.name.startswith("ssh-"), path.name.startswith("agent-")
+        out.append((path, None if agent else path.stem.lower(), agent, ssh))
+    for path in projects_root.glob("*/*/subagents/*.jsonl"):
+        out.append((path, path.parent.parent.name.lower(), True, path.parts[-4].startswith("ssh-")))
+    recent = []
+    for item in out:
+        try:
+            if item[0].stat().st_mtime >= since:
+                recent.append(item)
+        except OSError:
+            continue
+    return recent
+
+
+def tail_hash(f, offset):
+    start = max(0, offset - CURSOR_TAIL)
+    f.seek(start)
+    return hashlib.sha256(f.read(offset - start)).hexdigest()
+
+
+def read_requests(f, offset, found):
+    """Add to `found` ({id: request}) the requests of the whole lines from `offset` on. Returns where the last
+    whole line ends and how many requests had no id."""
+    without_id, rest = 0, b""
+    f.seek(offset)
+    while True:
+        chunk = f.read(READ_CHUNK)
+        if not chunk:
+            return offset, without_id
+        lines = (rest + chunk).split(b"\n")
+        rest = lines.pop()
+        offset += sum(map(len, lines)) + len(lines)
+        for line in lines:
+            if b'"usage"' not in line or b'"assistant"' not in line:
+                continue
+            r = usage_entry(line)
+            if r and not r["id"]:
+                without_id += 1
+            elif r:
+                r["id"] = str(r["id"])
+                found.setdefault(r["id"], []).append(r)
+
+
+def refresh_file(db, projects_root, item, cards):
+    """Read what is new in one transcript, and save its requests and cursor together. Returns the bytes read."""
+    path, session, agent, ssh = item
+    name = str(path.relative_to(projects_root))
+    known = db.execute("SELECT inode, size, mtime, offset, tail, without_id FROM files WHERE path = ?", (name,)).fetchone()
+    with open(path, "rb") as f:
+        st = os.fstat(f.fileno())
+        if known and known[:3] == (st.st_ino, st.st_size, st.st_mtime_ns):
+            return None
+        same = known and known[0] == st.st_ino and known[3] <= st.st_size and tail_hash(f, known[3]) == known[4]
+        start, without_id = (known[3], known[5]) if same else (0, 0)
+        found = {}
+        end, more = read_requests(f, start, found)
+        tail = tail_hash(f, end)
+    main = path.parent.parent.with_suffix(".jsonl") if path.parent.name == "subagents" else path
+    if agent and main == path:  # a host's: its session's copy is beside it
+        parent = next((r["parent"] for reports in found.values() for r in reports if r["parent"]), path.stem)
+        main = path.with_name(f"{parent}.jsonl")
+    subprocess_run = bool(found) and started_by_subprocess(main)
+    rows = []
+    for rid, reports in found.items():
+        merged = None
+        for r in reports:
+            owner = session or str(r["parent"] or path.stem).lower()
+            card = cards.get(owner) or {}
+            r.update(session=owner, subagent=int(agent), host=card.get("host") if ssh else "local",
+                     desktop=int(r["desktop"] and not subprocess_run), project=card.get("project") or project_name(r["cwd"]))
+            merged = merge_request(merged, r)
+        rows.append(merged)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        for r in rows:
+            old = db.execute(f"SELECT {', '.join(REQUEST_FIELDS)} FROM requests WHERE id = ?", (r["id"],)).fetchone()
+            r = merge_request(dict(zip(REQUEST_FIELDS, old)) if old else None, r)
+            db.execute(f"INSERT OR REPLACE INTO requests ({', '.join(REQUEST_FIELDS)}) VALUES "
+                       f"({', '.join('?' * len(REQUEST_FIELDS))})", [r[k] for k in REQUEST_FIELDS])
+        db.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?, ?, ?)",
+                   (name, st.st_ino, st.st_size, st.st_mtime_ns, end, tail, without_id + more))
+    return end - start
+
+
+def card_facts(logical):
+    """{cliSessionId: {"host", "project", "partial"}} from the Code-tab cards."""
+    return {str(s["card"]["cliSessionId"]).lower(): {
+        "host": s["card"].get("sshHost") or "local",
+        "project": project_name(s["card"].get("originCwd") or s["card"].get("cwd")),
+        "partial": bool(s["card"].get("subagentsTruncatedFor"))}
+        for s in logical.values() if s["card"].get("cliSessionId")}
+
+
+def sign_ins(state):
+    """`watch`'s record of the Claude Desktop accounts: [[since, account]], oldest first."""
+    watch = state.get("watch") if isinstance(state.get("watch"), dict) else {}
+    return [h for h in watch.get("history") or []
+            if isinstance(h, list) and len(h) == 2 and number(h[0]) and isinstance(h[1], str)]
+
+
+def cmd_observe_refresh():
+    now = time.time()
+    since = now - HISTORY_DAYS * 86400
+    db, why = open_history(write=True)
+    if db is None:
+        die(f"No history was read: {why}.")
+    cards = card_facts(logical_sessions(dashboard_cards(DEFAULT_CARDS)[0], DEFAULT_CARDS))
+    files = history_files(DEFAULT_PROJECTS, since)
+    changed = size = 0
+    shown = time.time()
+    try:
+        for n, item in enumerate(files, 1):
+            try:
+                read = refresh_file(db, DEFAULT_PROJECTS, item, cards)
+            except OSError:
+                continue  # gone, or not readable: the next refresh tries again
+            if read is not None:
+                changed, size = changed + 1, size + read
+            if sys.stderr.isatty() and time.time() - shown > 1:
+                shown = time.time()
+                print(f"\r{n} of {len(files)} transcripts, {size / 1e9:.1f} GB read", end="", file=sys.stderr, flush=True)
+        names = {str(item[0].relative_to(DEFAULT_PROJECTS)) for item in files}
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.executemany("INSERT OR REPLACE INTO signins VALUES (?, ?)", sign_ins(load_state()))
+            # The sign-in in force when the period starts stays, and so does the switch wait before it.
+            db.execute("DELETE FROM signins WHERE at < (SELECT max(at) FROM signins WHERE at <= ?)", (since - MOVE_WAIT_CAP,))
+            db.execute("DELETE FROM requests WHERE at < ?", (since,))
+            for session, in db.execute("SELECT DISTINCT session FROM requests WHERE host IS NULL").fetchall():
+                if session in cards:  # its card came after its transcript's copy
+                    db.execute("UPDATE requests SET host = ?, project = coalesce(?, project) WHERE session = ? AND host IS NULL",
+                               (cards[session]["host"], cards[session]["project"], session))
+            db.executemany("DELETE FROM files WHERE path = ?",
+                           [(p,) for p, in db.execute("SELECT path FROM files").fetchall() if p not in names])
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('refreshed_at', ?)", (now,))
+        kept = db.execute("SELECT count(*) FROM requests").fetchone()[0]
+    except Exception as e:  # sqlite3.Error, which only open_history can name
+        if type(e).__module__ != "sqlite3":
+            raise
+        die(f"The history could not be saved: {e}. What was already read is kept; run it again.")
+    finally:
+        db.close()
+    if sys.stderr.isatty():
+        print("\r\033[K", end="", file=sys.stderr)
+    say(f"Read {changed} file{'' if changed == 1 else 's'} ({size / 1e6:.1f} MB). The history has {kept} requests of the "
+        f"last {HISTORY_DAYS} days.", "green")
+    say(f"See them with: {PROG} observe report")
+    return 0
+
+
+HISTORY_NOTES = (
+    "The account is inferred from when each one was signed in to Claude Desktop. A switch while `watch` was "
+    "stopped is noticed late, and what ran in between counts for the previous account.",
+    "Sessions started in a terminal on a host are not measured.",
+    "These are tokens, not a share of any subscription.",
+)
+
+
+def usage_reports(db, cfg, cards, periods, now):
+    """One report per number of days in `periods`, and their shared coverage."""
+    signed = db.execute("SELECT at, account FROM signins ORDER BY at").fetchall()
+
+    def account_at(at, desktop):
+        """The account signed in at `at`; None when it is not Claude Desktop's, not known, or just switched."""
+        n = sum(since <= at for since, _ in signed) if desktop else 0
+        if not n or (n > 1 and at - signed[n - 1][0] < MOVE_WAIT_CAP):
+            return None
+        return signed[n - 1][1]
+
+    db.create_function("account_at", 2, account_at)
+    starts = {days: now - days * 86400 for days in periods}
+    window = " + ".join(f"(at >= {start!r})" for start in starts.values())  # how many of the periods it is in
+    groups = db.execute(f"SELECT {window}, account_at(at, desktop), project, model, host, activity, subagent, conflict, "
+                        "count(*), sum(input), sum(output), sum(cache_read), sum(cache_write) FROM requests "
+                        "WHERE at >= ? AND at <= ? GROUP BY 1, 2, 3, 4, 5, 6, 7, 8", (min(starts.values()), now + 60)).fetchall()
+    sessions = db.execute("SELECT session, max(at) FROM requests GROUP BY session").fetchall()
+    refreshed = db.execute("SELECT value FROM meta WHERE key = 'refreshed_at'").fetchone()
+    files, without_id = db.execute("SELECT count(*), coalesce(sum(without_id), 0) FROM files").fetchone()
+    names = {}
+    reports = []
+    ordered = sorted(periods, reverse=True)  # a row in n periods is in the n longest ones
+    for rank, days in enumerate(ordered, 1):
+        totals, by = dict.fromkeys(COUNTS, 0), {k: {} for k in ("account", "project", "model", "host", "activity", "origin")}
+        conflicts = unassigned = 0
+        for within, account, project, model, host, mask, agent, conflict, *counts in groups:
+            if within < rank:
+                continue
+            if conflict:
+                conflicts += counts[0]
+                continue
+            if account is None:
+                unassigned += counts[0]
+            elif account not in names:
+                names[account] = account_label(cfg, account)
+            activity = next((a for n, a in enumerate(ACTIVITIES) if mask >> n & 1), "reply")
+            keys = {"account": names.get(account), "project": project, "model": model, "host": host, "activity": activity,
+                    "origin": "subagent" if agent else "session"}
+            for into in [totals] + [by[k].setdefault(v, dict.fromkeys(COUNTS, 0)) for k, v in keys.items()]:
+                for k, n in zip(COUNTS, counts):
+                    into[k] += n
+        partial = sum(at >= starts[days] and (cards.get(s) or {}).get("partial", False) for s, at in sessions)
+        reports.append({
+            "schema_version": 1, "days": days, "from": utc(starts[days]), "to": utc(now),
+            "refreshed_at": utc(refreshed[0]) if refreshed else None, "totals": totals,
+            "by": {k: sorted((dict({"key": key}, **c) for key, c in v.items()),
+                             key=lambda r: (-r["output"], str(r["key"]))) for k, v in by.items()},
+            "coverage": {"files": files, "conflicts": conflicts, "unassigned": unassigned, "without_id": without_id,
+                         "partial_sessions": partial, "notes": list(HISTORY_NOTES)}})
+    return sorted(reports, key=lambda r: r["days"])
+
+
+def history_reports(cfg, logical, periods, now):
+    """(reports, None), or (None, why) like open_history."""
+    db, why = open_history()
+    if db is None:
+        return None, why
+    try:
+        return usage_reports(db, cfg, card_facts(logical), periods, now), None
+    except Exception as e:
+        if type(e).__module__ != "sqlite3":
+            raise
+        return None, f"{home_path(HISTORY_DB)} cannot be used: {e}"
+    finally:
+        db.close()
+
+
+def short_count(n):
+    for size, unit in ((1e9, "B"), (1e6, "M"), (1e3, "k")):
+        if n >= size:
+            return f"{n / size:.1f}{unit}"
+    return str(n)
+
+
+def cmd_observe_report(args):
+    if not 1 <= args.days <= HISTORY_DAYS:
+        die(f"--days goes from 1 to {HISTORY_DAYS}: that is how long the history keeps the counts.")
+    logical = logical_sessions(dashboard_cards(DEFAULT_CARDS)[0], DEFAULT_CARDS)
+    reports, why = history_reports(load_config(), logical, [args.days], time.time())
+    if reports is None:
+        die(f"No report: {why}." if why else f"There is no history yet. Read the transcripts first: {PROG} observe refresh")
+    r = reports[0]
+    if args.json:
+        print(json.dumps(r, indent=2, ensure_ascii=False))
+        return 0
+
+    def row(name, c):
+        return f"  {name[:34]:34}" + "".join(f"{short_count(c[k]):>10}" for k in COUNTS)
+
+    print(f"Tokens of the last {r['days']} days, read on {r['refreshed_at']} (update: {PROG} observe refresh)")
+    print(f"  {'':34}{'requests':>10}{'input':>10}{'output':>10}{'cache rd':>10}{'cache wr':>10}")
+    print(row("total", r["totals"]))
+    unknown = {"account": "Unassigned", "host": "unknown host"}
+    for group, rows in r["by"].items():
+        print(f"by {group}")
+        for c in rows[:10]:
+            print(row(str(c["key"]) if c["key"] is not None else unknown.get(group, "unknown"), c))
+        if len(rows) > 10:
+            print(f"  and {len(rows) - 10} more: add --json to see them")
+    c = r["coverage"]
+    print(f"Coverage: {c['files']} transcripts. {c['unassigned']} requests have no known account, {c['conflicts']} did not add up "
+          f"and were left out, {c['without_id']} had no id. {c['partial_sessions']} sessions have subagents that Claude "
+          "Desktop did not copy here.")
+    for note in c["notes"]:
+        print(f"- {note}")
+    return 0
+
+
 def dashboard_snapshot(now):
     """Everything the dashboard shows, as plain data; docs/plans/2026-12-21-dashboard-and-history.md lists the
     fields. A value that is not known is None."""
@@ -3857,7 +4249,7 @@ def dashboard_snapshot(now):
         if not isinstance(state[key], dict):
             state[key] = {}
     watch = state.get("watch") if isinstance(state.get("watch"), dict) else {}
-    history = [h for h in watch.get("history") or [] if isinstance(h, list) and len(h) == 2 and number(h[0])]
+    history = sign_ins(state)
     pending = [p for p in watch.get("pending") or [] if isinstance(p, dict) and isinstance(p.get("cli"), str)]
     data = load_json(RESUME_FILE)
     data = data if isinstance(data, dict) else {}
@@ -3888,6 +4280,9 @@ def dashboard_snapshot(now):
         if why:
             warnings.append({"code": "access_unreadable", "detail": why})
     artifacts = artifact_rows(cfg, arts, logical, {s["id"] for s in sessions}, access, now)
+    usage, why = history_reports(cfg, logical, (1, 7, HISTORY_DAYS), now)
+    if why:
+        warnings.append({"code": "history_unavailable", "detail": why})
     return {
         "schema_version": SNAPSHOT_SCHEMA, "relay_version": __version__, "generated_at": utc(now), "export": False,
         "sources": sources, "accounts": accounts, "sessions": sessions, "sessions_omitted": omitted,
@@ -3895,7 +4290,8 @@ def dashboard_snapshot(now):
         "artifact_counts": {"total": len(artifacts), "pending": sum(not a["shared_at"] for a in artifacts),
                             "by_destination": None if access is None else access_counts(artifacts)},
         "attention": attention_rows(accounts, hosts, sessions, handoffs, warnings, now),
-        "usage": None, "usage_coverage": None, "warnings": warnings,
+        "usage": usage, "warnings": warnings,
+        "usage_coverage": {"refreshed_at": usage[0]["refreshed_at"], "files": usage[0]["coverage"]["files"]} if usage else None,
     }
 
 
@@ -3949,8 +4345,10 @@ def redacted(snap):
     def pick(row, *keys):
         return {k: row[k] for k in keys}
 
-    projects = aliases((s["project"] for s in snap["sessions"]), "Project")
-    hosts = dict(aliases((h["name"] for h in snap["hosts"] if h["name"] != "local"), "Host"), local="local")
+    measured = snap["usage"][-1]["by"] if snap["usage"] else {"project": [], "host": []}  # the longest period has them all
+    projects = aliases([s["project"] for s in snap["sessions"]] + [r["key"] for r in measured["project"]], "Project")
+    hosts = dict(aliases((n for n in [h["name"] for h in snap["hosts"]] + [r["key"] for r in measured["host"]]
+                          if n != "local"), "Host"), local="local")
     ids = {s["id"]: f"s{n}" for n, s in enumerate(snap["sessions"], 1)}
     out = pick(snap, "schema_version", "relay_version", "generated_at", "sessions_omitted", "artifact_counts")
     out["export"] = True
@@ -3971,7 +4369,14 @@ def redacted(snap):
     out["attention"] = [dict(a, **{k: m[a[k]] for k, m in (("session", ids), ("host", hosts)) if k in a})
                         for a in snap["attention"]]
     out["warnings"] = [{"code": w["code"], "detail": None} for w in snap["warnings"]]
-    out["usage"], out["usage_coverage"] = None, None
+    out["usage"] = snap["usage"] and [dict(
+        pick(u, "schema_version", "days", "from", "to", "refreshed_at", "totals"),
+        by={k: [dict(pick(r, *COUNTS), key=names.get(r["key"]) if names else r["key"]) for r in u["by"][k]]
+            for k, names in (("account", None), ("project", projects), ("model", None), ("host", hosts),
+                             ("activity", None), ("origin", None))},
+        coverage=pick(u["coverage"], "files", "conflicts", "unassigned", "without_id", "partial_sessions", "notes"))
+        for u in snap["usage"]]
+    out["usage_coverage"] = snap["usage_coverage"] and pick(snap["usage_coverage"], "refreshed_at", "files")
     return out
 
 
@@ -4087,6 +4492,12 @@ dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 16px;mar
 dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
 .more{margin-top:12px}.intro{margin-bottom:12px}
 .empty{padding:20px 16px;color:var(--muted)}
+.groups{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,440px),1fr));gap:12px}
+.tiles{display:flex;flex-wrap:wrap;gap:12px 32px;margin:16px 0 20px;font-size:13px}.tiles dd{font-size:22px;font-weight:600;color:var(--fg)}
+table{width:100%;border-collapse:collapse}caption{text-align:left;font-weight:600;padding-bottom:6px}
+th{text-align:left;font-weight:400;padding:5px 12px 5px 0;width:100%;overflow-wrap:anywhere}
+td{text-align:right;white-space:nowrap;vertical-align:bottom;padding:5px 0;font-variant-numeric:tabular-nums}
+.notes{margin:0;padding-left:20px}
 .group{font-size:13px;font-weight:600;color:var(--muted);background:var(--bg)}
 .pick{display:flex;align-items:center;justify-content:center;width:44px;height:44px;margin-left:-12px}
 .pick input{width:20px;height:20px;min-height:0;accent-color:var(--fill)}
@@ -4466,9 +4877,66 @@ function artifacts() {
     })];
 }
 
+/* Usage */
+const MEASURES = {output: "Output tokens", input: "Input tokens", cache_read: "Cache read tokens", cache_write: "Cache write tokens", requests: "Requests"};
+const GROUPS = {account: "Account", project: "Project", model: "Model", host: "Machine", activity: "Activity", origin: "Who asked"};
+const ACTIVITY = {test: "Tests and checks", edit: "Editing", agent: "Starting agents", shell: "Shell", web: "Web", mcp: "Connected tools (MCP)",
+  read: "Reading and searching", other: "Other tools", reply: "Reply only"};
+const TOP = 8;
+const compact = n => new Intl.NumberFormat("en", {notation: "compact", maximumFractionDigits: 1}).format(n);
+const exact = r => Object.entries(MEASURES).map(([k, name]) => `${name}: ${r[k].toLocaleString("en")}`).join("\n");
+function keyName(group, key) {
+  if (key === null || key === undefined) return {account: "Unassigned", host: "Unknown machine"}[group] || "Unknown";
+  if (group === "host") return key === "local" ? "This machine" : key;
+  if (group === "origin") return key === "subagent" ? "Subagents" : "Sessions";
+  return group === "activity" ? ACTIVITY[key] || key : key;
+}
+function usageGroup(group, report, measure) {
+  const rows = [...report.by[group]].sort((a, b) => b[measure] - a[measure]);
+  const total = report.totals[measure];
+  const top = rows.slice(0, rows.length > TOP + 1 ? TOP : TOP + 1);
+  const rest = rows.slice(top.length);
+  const shown = top.map(r => [keyName(group, r.key), r]);
+  if (rest.length) shown.push([`${rest.length} others`, rest.reduce((sum, r) => Object.fromEntries(Object.keys(MEASURES).map(k => [k, (sum[k] || 0) + r[k]])), {})]);
+  const most = Math.max(1, ...shown.map(([, r]) => r[measure]));
+  return h("section", {className: "card"}, h("table", {}, h("caption", {}, GROUPS[group]),
+    h("tbody", {}, shown.map(([name, r]) => h("tr", {title: exact(r)}, h("th", {scope: "row"}, name,
+      h("div", {className: "track", "aria-hidden": "true"}, h("div", {className: "bar", width: `${100 * r[measure] / most}%`}))),
+      h("td", {}, compact(r[measure]), h("span", {className: "small muted"}, total && r[measure] ? ` ${r[measure] / total < 0.01 ? "<1" : Math.round(100 * r[measure] / total)}%` : "")))))));
+}
+function usage() {
+  if (!D.usage) return [h("div", {className: "card"}, h("p", {}, D.export ? "There was no token history when this copy was made." :
+    "There is no token history yet. This command counts the tokens in the transcripts on this machine. It uses no tokens, and the first time can take minutes."),
+    command("claude-relay observe refresh"))];
+  const f = filters.usage = Object.assign({days: "7", measure: "output"}, filters.usage);
+  const body = h("div", {});
+  const choice = (key, label, choices) => h("label", {}, label, h("select", {onchange: e => { f[key] = e.target.value; remember(); render(); }},
+    choices.map(([v, t]) => h("option", {value: v, selected: v === f[key]}, t))));
+  function render() {
+    const r = D.usage.find(u => String(u.days) === f.days) || D.usage[0];
+    const c = r.coverage;
+    body.replaceChildren(
+      h("dl", {className: "tiles"}, Object.entries(MEASURES).map(([k, name]) => h("div", {title: r.totals[k].toLocaleString("en")}, h("dt", {}, name), h("dd", {}, compact(r.totals[k]))))),
+      r.totals.requests ? h("div", {className: "groups"}, Object.keys(GROUPS).map(g => usageGroup(g, r, f.measure))) :
+        h("p", {className: "empty"}, "No request in this period."),
+      h("h2", {}, "What this does not say"),
+      h("ul", {className: "notes"}, [
+        `${plural(c.unassigned, "request")} with no known account.`,
+        c.conflicts ? `${plural(c.conflicts, "request")} left out, because the copies of each did not agree.` : null,
+        c.without_id ? `${plural(c.without_id, "line")} skipped, with no request id.` : null,
+        c.partial_sessions ? `${plural(c.partial_sessions, "session")} with subagents that Claude Desktop did not copy to this machine.` : null,
+        ...c.notes].filter(Boolean).map(t => h("li", {}, t))));
+  }
+  render();
+  return [h("div", {className: "tools"}, choice("days", "Period", D.usage.map(u => [String(u.days), u.days === 1 ? "24 hours" : `${u.days} days`])),
+    choice("measure", "Compare by", Object.entries(MEASURES))),
+    h("p", {className: "small muted"}, "Transcripts read ", when(D.usage_coverage.refreshed_at), "."), body,
+    D.export ? null : command("claude-relay observe refresh")];
+}
+
 /* The page */
 const VIEWS = {overview: ["Overview", overview, D.attention.length], sessions: ["Sessions", sessions, D.sessions.length],
-  artifacts: ["Artifacts", artifacts, D.artifacts.length]};
+  artifacts: ["Artifacts", artifacts, D.artifacts.length], usage: ["Usage", usage, 0]};
 const main = h("main", {id: "main", tabIndex: -1});
 const links = Object.entries(VIEWS).map(([id, [name, , n]]) =>
   h("a", {href: `#${id}`}, name, n ? h("span", {className: "count"}, String(n)) : null));
@@ -4489,6 +4957,7 @@ function age() {
 const problems = D.warnings.filter(w => w.code !== "watch_stale").map(w => ({
   source_unreadable: `Could not read the ${w.detail || "one of the sources"}. What comes from it is missing here.`,
   access_unreadable: `${w.detail || "The artifact access file cannot be used"}. It was left as it is, and what was shared with each account is not shown.`,
+  history_unavailable: `The token history was not read: ${w.detail || "it cannot be used"}.`,
   index_not_saved: "Could not save the dashboard's index, so the next run will be slow again.",
 }[w.code] || w.code));
 app.append(h("div", {className: "wrap"},
@@ -4568,6 +5037,13 @@ def build_parser():
     out.add_argument("--export", metavar="PATH", help="write a copy without titles, links, emails, hosts or paths")
     dash.add_argument("--open", action="store_true", help="open the page in the browser")
 
+    obs = sub.add_parser("observe", help="count the tokens in the transcripts of this machine; sends nothing")
+    obs_sub = obs.add_subparsers(dest="action", required=True)
+    obs_sub.add_parser("refresh", help="read what is new in the transcripts of the last 14 days")
+    rep = obs_sub.add_parser("report", help="tokens by account, project, model, host and activity")
+    rep.add_argument("--days", type=int, default=7, metavar="N", help="1 to 14 (default: 7)")
+    rep.add_argument("--json", action="store_true", help="print the report as JSON")
+
     svc = sub.add_parser("service", help="run `watch` in the background (launchd agent, macOS)")
     svc.add_argument("action", choices=["install", "uninstall", "status"])
 
@@ -4643,6 +5119,8 @@ def main(argv=None):
         return cmd_artifacts(args)
     if args.command == "dashboard":
         return cmd_dashboard(args)
+    if args.command == "observe":
+        return cmd_observe_refresh() if args.action == "refresh" else cmd_observe_report(args)
     ap.print_help()
     return 1
 

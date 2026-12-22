@@ -4451,7 +4451,7 @@ nav{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:20px}
 nav a{display:flex;align-items:center;gap:8px;min-height:44px;padding:0 14px;color:var(--muted);text-decoration:none;font-weight:600;border-bottom:2px solid transparent}
 nav a:hover{color:var(--fg)}
 nav a[aria-current]{color:var(--fg);border-color:var(--fg)}
-:focus-visible{outline:2px solid var(--fill);outline-offset:2px}
+:focus-visible{outline:2px solid var(--fill);outline-offset:2px}main:focus{outline:0}
 .count{font-size:13px;font-weight:500;color:var(--muted)}
 .note{border-radius:10px;padding:12px 16px;background:var(--warn-bg);color:var(--warn);margin-bottom:16px}
 .list{list-style:none;margin:0;padding:0;background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
@@ -4686,14 +4686,32 @@ function overview() {
 
 /* Lists with filters: the controls stay, only the rows are drawn again. */
 const PAGE = 50;
+/* Drawing again removes the control in use, and the keyboard would lose its place. Each control says what it is in
+   data-key, so the new one gets the focus. Only for the keyboard does the page scroll to it. */
+function inUse(...areas) {
+  const c = document.activeElement;
+  return areas.some(a => a.contains(c)) && c.dataset.key ? {key: c.dataset.key, keyboard: c.matches(":focus-visible")} : null;
+}
+function refocus(was, ...areas) {
+  const controls = was ? areas.flatMap(a => [...a.querySelectorAll("[data-key]")]) : [];
+  const again = controls.find(c => c.dataset.key === was.key) || controls[0];
+  if (again) again.focus({preventScroll: !was.keyboard});
+}
 function filtered({id, rows, draw, controls, match, noun, order, group, bar}) {
   const f = filters[id] = filters[id] || {};
   const list = h("ul", {className: "list"});
   const count = h("p", {className: "small muted", role: "status"});
   const tools = h("div", {});
-  const more = h("button", {className: "more", onclick: () => { limit += PAGE; render(); }}, `Show ${PAGE} more`);
+  const more = h("button", {className: "more", onclick: () => {
+    const row = limit;
+    limit += PAGE;
+    render();
+    const next = more.hidden && [...list.children].filter(li => li.className !== "group")[row];
+    if (next) (next.querySelector("a,button,input") || more).focus();
+  }}, `Show ${PAGE} more`);
   let limit = PAGE;
   function render() {
+    const was = inUse(tools, list);
     const found = order(rows.filter(r => match(r, f)));
     if (bar) tools.replaceChildren(...[bar(found, render)].flat(9).filter(Boolean));  // first: it may clear what the rows show
     let last;
@@ -4703,6 +4721,7 @@ function filtered({id, rows, draw, controls, match, noun, order, group, bar}) {
     }) : [h("li", {className: "empty"}, rows.length ? "Nothing matches these filters." : `No ${noun} to show.`)]));
     count.textContent = `${plural(found.length, noun)}${found.length < rows.length ? ` of ${rows.length}` : ""}`;
     more.hidden = found.length <= limit;
+    refocus(was, tools, list);
   }
   const changed = () => { limit = PAGE; remember(); render(); };
   const inputs = controls.map(c => {
@@ -4741,7 +4760,7 @@ function sessionRow(s, render) {
     move ? ["Limit", `${HANDOFF[move.state][2]}; stopped ${full(move.stopped_at)}`] : null,
   ].filter(Boolean);
   return h("li", {}, h("div", {className: "row"},
-    h("button", {className: "star", "aria-pressed": String(pinned), "aria-label": `Pin ${nameOf(s)}`, title: pinned ? "Unpin" : "Pin",
+    h("button", {className: "star", "data-key": `pin ${s.id}`, "aria-pressed": String(pinned), "aria-label": `Pin ${nameOf(s)}`, title: pinned ? "Unpin" : "Pin",
       onclick: () => { if (pinned) pins.delete(s.id); else pins.add(s.id); remember(); render(); }}, pinned ? "★" : "☆"),
     h("div", {className: "grow"}, h("div", {className: "title"}, nameOf(s)),
       h("div", {className: "small muted"}, [s.title ? s.project : null, hostName(s.host), s.starred ? "starred in Claude Desktop" : null]
@@ -4805,10 +4824,10 @@ function byDestination(counts) {
     const all = found.length > 0 && links.length === found.length;
     return h("div", {className: "card batch"},
       h("div", {className: "tools"},
-        h("button", {disabled: !found.length, onclick: () => { found.forEach(a => all ? selected.delete(a.url) : selected.add(a.url)); render(); }},
+        h("button", {"data-key": "all", disabled: !found.length, onclick: () => { found.forEach(a => all ? selected.delete(a.url) : selected.add(a.url)); render(); }},
           all ? "Select none" : `Select all ${found.length}`),
         email ? h("button", {onclick: () => copy(email), title: email}, `Copy ${f.to}'s email`) : null,
-        h("label", {}, "Record as", h("select", {onchange: e => { f.record = e.target.value; remember(); render(); }},
+        h("label", {}, "Record as", h("select", {"data-key": "record", onchange: e => { f.record = e.target.value; remember(); render(); }},
           [["sent", "Sent"], ["confirmed", "Confirmed"], ["pending", "To share"]].map(([v, t]) => h("option", {value: v, selected: v === f.record}, t))))),
       links.length ? command(`claude-relay artifacts access ${links.map(quote).join(" ")} --to ${quote(f.to)} --state ${f.record}`) :
         h("p", {className: "small muted"}, "Share on claude.ai, then select what you shared to get the command that records it."));
@@ -4817,7 +4836,7 @@ function byDestination(counts) {
     const from = a.sessions.map(id => byId.get(id)).filter(Boolean).map(nameOf).join(", ");
     const safe = a.url && a.url.startsWith("https://");
     return h("li", {}, h("div", {className: "row"},
-      safe ? h("label", {className: "pick"}, h("input", {type: "checkbox", checked: selected.has(a.url), "aria-label": `Select ${a.title}`,
+      safe ? h("label", {className: "pick"}, h("input", {type: "checkbox", "data-key": `pick ${a.url}`, checked: selected.has(a.url), "aria-label": `Select ${a.title}`,
         onchange: e => { if (e.target.checked) selected.add(a.url); else selected.delete(a.url); render(); }})) : null,
       h("div", {className: "grow"},
         safe ? h("a", {className: "title", href: a.url, target: "_blank", rel: "noopener noreferrer"}, a.title) : h("span", {className: "title"}, a.title),
@@ -4918,7 +4937,7 @@ function usage() {
 /* The page */
 const VIEWS = {overview: ["Overview", overview, D.attention.length], sessions: ["Sessions", sessions, D.sessions.length],
   artifacts: ["Artifacts", artifacts, D.artifacts.length], usage: ["Usage", usage, 0]};
-const main = h("main", {id: "main"});
+const main = h("main", {id: "main", tabIndex: -1});
 const links = Object.entries(VIEWS).map(([id, [name, , n]]) =>
   h("a", {href: `#${id}`}, name, n ? h("span", {className: "count"}, String(n)) : null));
 function show() {
@@ -4928,12 +4947,12 @@ function show() {
   opened = null;
   document.title = `${VIEWS[id][0]} · claude-relay`;
 }
-const old = h("div", {className: "note"});
+const old = h("div", {className: "note", hidden: true});
 function age() {
   for (const t of document.querySelectorAll("time")) t.textContent = relative(t.dateTime);
   const late = Date.now() - new Date(D.generated_at) > 15 * 60000;
+  if (late && old.hidden) old.append(`This page is from ${full(D.generated_at)}. It does not update by itself.`, command("claude-relay dashboard --open") || "");
   old.hidden = !late;
-  old.replaceChildren(`This page is from ${full(D.generated_at)}. It does not update by itself.`, late ? command("claude-relay dashboard --open") || "" : "");
 }
 const problems = D.warnings.filter(w => w.code !== "watch_stale").map(w => ({
   source_unreadable: `Could not read the ${w.detail || "one of the sources"}. What comes from it is missing here.`,
@@ -4946,7 +4965,11 @@ app.append(h("div", {className: "wrap"},
     h("p", {className: "small muted"}, D.export ? "Redacted copy · " : "", `${full(D.generated_at)} (${zone})`)),
   h("nav", {"aria-label": "Views"}, links), old, problems.map(p => h("div", {className: "note"}, p)), main,
   h("footer", {}, `claude-relay ${D.relay_version}. Read from files on this machine: opening or refreshing this page uses no tokens.`)), toast);
-window.addEventListener("hashchange", () => { show(); window.scrollTo(0, 0); });
+window.addEventListener("hashchange", () => {
+  show();
+  if (document.activeElement === document.body) main.focus();  // the link that led here is gone
+  window.scrollTo(0, 0);
+});
 show();
 age();
 setInterval(age, 60000);"""

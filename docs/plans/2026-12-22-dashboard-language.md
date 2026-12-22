@@ -167,16 +167,16 @@ one function per kind translates its display, and the search looks at what is di
 
 ## Acceptance criteria
 
-- [ ] Every text of the four views, of the notices and of the export shows in the chosen language, with none left in
+- [x] Every text of the four views, of the notices and of the export shows in the chosen language, with none left in
   the other one.
-- [ ] Switching keeps the view, the filters, the focus, the rows shown and the open details, and sets `<html lang>`.
-- [ ] The choice is still there after `claude-relay dashboard` runs again, and gives way when the setting changes to
+- [x] Switching keeps the view, the filters, the focus, the rows shown and the open details, and sets `<html lang>`.
+- [x] The choice is still there after `claude-relay dashboard` runs again, and gives way when the setting changes to
   another value.
-- [ ] With `auto`, a browser in Portuguese opens the page in Portuguese, and one in any other language in English.
-- [ ] `--json` has the same keys and values as in 2.9.0 on the same data.
-- [ ] The export leaks nothing in either language.
-- [ ] No sideways scroll at 390 px in either language.
-- [ ] The page still loads nothing and runs only its own script, by hash.
+- [x] With `auto`, a browser in Portuguese opens the page in Portuguese, and one in any other language in English.
+- [x] `--json` has the same keys and values as in 2.9.0 on the same data.
+- [x] The export leaks nothing in either language.
+- [x] No sideways scroll at 390 px in either language.
+- [x] The page still loads nothing and runs only its own script, by hash.
 
 ## Implementation plan
 

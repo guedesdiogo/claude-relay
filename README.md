@@ -437,8 +437,8 @@ terminal would use, which sessions stopped on a limit and whether they went on, 
 It is a picture of the moment you ran the command: run it again to update it.
 
 The page is in English and in Brazilian Portuguese, and so is its copy for another device. It opens in the
-browser's language, and the selector at the top changes it at once. The browser remembers what you chose there.
-`claude-relay config language pt-BR` (or `en`) sets the language the next pages open in, whatever the browser's is.
+browser's language, or in the one you set with `claude-relay config language pt-BR` (or `en`). The selector at the
+top changes it at once, and the browser remembers what you chose there until that setting changes.
 
 It only reads files that are already on this machine. It starts no `claude`, contacts no host, reads no
 token and moves nothing, so it uses no tokens. The first run reads every Code-tab card, which can take a

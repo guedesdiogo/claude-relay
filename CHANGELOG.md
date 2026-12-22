@@ -4,7 +4,8 @@
 
 - New: the dashboard, and the copy `--export` writes, are also in Brazilian Portuguese. The page opens in the
   browser's language and has a selector that changes it at once and is remembered. `claude-relay config language
-  en|pt-BR|auto` sets the one it opens in. `--json` did not change.
+  en|pt-BR|auto` sets the one it opens in. Relative times are now written out ("3 hours ago").
+  `--json` did not change.
 
 ## 2.9.0 — 2026-12-22
 

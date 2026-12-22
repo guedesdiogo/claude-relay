@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.9.0 — 2026-12-22
 
 - New: `claude-relay dashboard` writes a page with the accounts, the sessions and the artifacts, from files
   already on this machine. It says which account each session is on, what a new terminal would use, and

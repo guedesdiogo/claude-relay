@@ -8,8 +8,9 @@
 **Use several Claude subscriptions as one, without losing your sessions.**
 
 - **In the terminal**, `claude-relay run` starts Claude Code with one of your accounts. When that
-  account gets close to its usage limit, or hits it, claude-relay switches to the next account and
-  resumes the **same session** on its own: you keep working where you were.
+  account gets close to its usage limit, or hits it, claude-relay switches to the
+  [next account](#the-next-account) and resumes the **same session** on its own: you keep working where
+  you were.
 - **In Claude Desktop**, `claude-relay desktop` brings your Code-tab sessions along when you switch
   accounts, and restarts Claude Desktop's helpers on your SSH servers so remote sessions use the
   new account too.
@@ -107,7 +108,8 @@ claude-relay joins the lines back. The prompt, `pbpaste | claude-relay accounts 
 `--token-file PATH` all accept a split token. A piece of a token is refused, and nothing is saved.
 
 On macOS tokens go into the **Keychain**; on Linux into `~/.config/claude-relay/tokens/` with
-permissions `600`. The first account you add is the one used first.
+permissions `600`. The first account you add is the one used first; after it, claude-relay goes to
+[the one with the least used week](#the-next-account).
 
 ### 2. Start Claude through claude-relay
 
@@ -146,6 +148,24 @@ If you already have a status line of your own, it is kept and this line is added
 
 Accounts that reached the threshold or the limit are skipped until their window resets.
 `claude-relay accounts list` shows when each one is available again.
+
+#### The next account
+
+`run`, the notification of [`watch`](#automatic-switching-watch) and the [dashboard](#dashboard) name the same next
+account. It is the first of these that is neither blocked nor at the threshold:
+
+1. the **active** account: the one you chose with `claude-relay use NAME`, or the one `run` last moved to. When Claude
+   Desktop changes account, `watch` makes that one active;
+2. the account with the **least used week**. A week that has reset since it was measured counts as 0%;
+3. an account whose week was never measured;
+4. only for `watch` and the dashboard, an account whose token was rejected, because Claude Desktop has a login of its
+   own, and then an account of Claude Desktop that is not linked to a name, shown as "unlinked" and the start of its id.
+
+Accounts that tie follow the order in which you added them. So the order is not a priority: an account you keep as a
+spare is used first when its week is the least used. To choose one yourself, run `claude-relay use NAME`.
+
+`run` can still go to another account when this machine has no token for the one named, when `follow_desktop` is off,
+and on an SSH host, which knows only the usage measured there.
 
 Set the threshold with `claude-relay config threshold 90`. **`100` means "only switch when the
 limit is actually hit"**.
@@ -279,8 +299,8 @@ owns it.
    `claude-relay use NAME` on any of these machines. A new token from `claude-relay accounts add NAME`
    also clears a "token rejected" mark. The next pass clears the mark everywhere. A limit hit after
    that marks the account again.
-3. It sends a notification: *"work hit its weekly limit until Thu 22 Oct 17:00. Sign Claude Desktop
-   in to home."*
+3. It sends a notification that names [the next account](#the-next-account): *"work hit its weekly limit
+   until Thu 22 Oct 17:00. Sign Claude Desktop in to home."*
 4. When Claude Desktop is signed in to another account and every session on the Mac and on your
    hosts has ended its turn, it quits the app, moves the sessions, restarts the helpers on your hosts
    and reopens the app. A session that wrote in the last 30 s still counts as in its turn, and so
@@ -435,7 +455,7 @@ claude-relay dashboard --export ~/relay.html  # a redacted copy, to read on anot
 One page, `~/.config/claude-relay/dashboard.html`, with four views. Each one opens with a sentence that answers
 its question:
 
-- **Timeline:** which account to use now, and where to go if it stops. Each account has a lane, 7 days back and
+- **Timeline:** which account to use now, and [where to go](#the-next-account) if it stops. Each account has a lane, 7 days back and
   7 ahead: when it was signed in to Claude Desktop, which sessions stopped, until when it is blocked and when its
   week resets. Below it are what waits for you, with the next step, and each account in detail.
 - **Sessions:** how many wait for you and how many are running. Choose a day, search, or filter by account,
@@ -507,7 +527,7 @@ with many gigabytes; after that it goes on from where it stopped. It uses no tok
 | `claude-relay accounts list` / `status` | Accounts, recorded usage and availability. `*` marks the first choice. |
 | `claude-relay accounts remove NAME` | Forget an account and delete its token. |
 | `claude-relay accounts link NAME ACCOUNT_ID` | Name a Claude Desktop account, so `watch` marks and names it. |
-| `claude-relay use NAME` | Make an account the first choice. |
+| `claude-relay use NAME` | Make an account the first choice: [the next account](#the-next-account) while it is free. |
 | `claude-relay reset [NAME]` | Forget recorded usage, so skipped accounts are tried again (on every machine, through `watch`). |
 | `claude-relay config [KEY [VALUE]]` | Show or change settings. |
 | `claude-relay remote add/remove/list HOST` | SSH hosts that `desktop` restarts and `watch` keeps in sync. |

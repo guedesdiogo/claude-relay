@@ -82,6 +82,7 @@ RESUME_FILE = RELAY_HOME / "resume.json"
 WATCH_LOG = RELAY_HOME / "watch.log"
 ARTIFACTS_FILE = RELAY_HOME / "artifacts.json"
 ARTIFACTS_HTML = RELAY_HOME / "artifacts.html"
+ACCESS_FILE = RELAY_HOME / "artifact-access.json"  # the owner's records: nothing can rebuild it
 DASHBOARD_HTML = RELAY_HOME / "dashboard.html"
 CARDS_INDEX = RELAY_HOME / "cards-index.json"  # the dashboard's cache; it can be deleted
 CLAUDE_ENV = RELAY_HOME / "claude.env"  # sourced by the shell startup files: `claude` there follows Claude Desktop
@@ -2731,7 +2732,7 @@ def watch_pass(cfg):
         results[host] = reply
         since[host] = now
         # Its own call, so a list too long for one ssh argument never stops the marks above.
-        areply, aerr = remote_sync(host, {"artifacts": arts}) if arts else ({}, None)
+        areply, aerr = remote_sync(host, {"artifacts": for_hosts(arts)}) if arts else ({}, None)
         if areply is None:
             wsay(f"Could not send the artifacts index to {host} ({aerr}).", "yellow")
         elif areply.get("artifacts_shared"):
@@ -2956,10 +2957,19 @@ def card_deleted(path, card, deleted):
             or card.get("cliSessionId") in gone)
 
 
+def item_account(cfg, item):
+    """The Claude Desktop account that owns an artifact. An older item has only the owner's name:
+    the account that name is linked to now, or the name itself when no account has it, since then it is the id."""
+    if isinstance(item.get("account"), str) and item["account"]:
+        return item["account"]
+    acc = find_account(cfg, item["owner"])
+    return acc.get("desktop_account") if acc else item["owner"]
+
+
 def scan_artifacts(cfg, cards_root, history, known=None):
-    """{url: {owner, title, session, updatedAt}} for every artifact in a Code-tab card that is not
-    deleted. Like foreign_artifacts, an artifact belongs to the account Claude Desktop was signed in to
-    at its updatedAt; one from before `watch`'s history has no known owner and is left out. The same
+    """{url: {owner, account, title, session, sessionId, updatedAt}} for every artifact in a Code-tab card
+    that is not deleted. `account` is the owner's Claude Desktop account, which a new name does not change.
+    Like foreign_artifacts, an artifact belongs to the account Claude Desktop was signed in to at its updatedAt; one from before `watch`'s history has no known owner and is left out. The same
     session's card in several accounts lists the same artifacts: the newest entry wins. An artifact
     already in `known` (the previous pass's items) keeps its owner, since watch's history is short."""
     known = known or {}
@@ -2973,14 +2983,23 @@ def scan_artifacts(cfg, cards_root, history, known=None):
                     and isinstance(entry.get("url"), str) and entry["url"].startswith("https://")):
                 continue
             prev = known.get(entry["url"])
-            owner = prev["owner"] if isinstance(prev, dict) and prev.get("owner") else \
-                desktop_key(cfg, desktop_account_at(history, entry["updatedAt"] / 1000) or "")
+            if isinstance(prev, dict) and prev.get("owner"):
+                owner, account = prev["owner"], item_account(cfg, prev)
+            else:
+                account = desktop_account_at(history, entry["updatedAt"] / 1000)
+                owner = desktop_key(cfg, account or "")
             if not owner or entry["updatedAt"] <= (items.get(entry["url"]) or {}).get("updatedAt", -1):
                 continue
-            items[entry["url"]] = {"owner": owner, "title": entry.get("title") or "untitled",
+            items[entry["url"]] = {"owner": owner, "account": account, "title": entry.get("title") or "untitled",
                                    "session": card.get("title") or card.get("cliSessionId") or "",
-                                   "updatedAt": entry["updatedAt"]}
+                                   "sessionId": card.get("sessionId"), "updatedAt": entry["updatedAt"]}
     return items
+
+
+def for_hosts(data):
+    """The index without the fields only the Mac uses: it goes in one ssh argument, whose size is limited."""
+    return dict(data, items={url: {k: v for k, v in i.items() if k not in ("account", "sessionId")}
+                             for url, i in data["items"].items()})
 
 
 def save_artifacts(update):
@@ -3157,7 +3176,122 @@ const s=p.querySelector('input[type=search]');if(s)s.oninput=()=>{{q=s.value.toL
 """
 
 
+ACCESS_VERSION = 1
+ACCESS_STATES = ("sent", "confirmed", "pending")
+TO_SHARE = ("pending", "recheck", "legacy")  # the states that still ask for something
+ACCESS_HISTORY = 20
+
+
+def load_access():
+    """({account id: {url: record}}, None), or (None, why) when the file cannot be used. It is then left as
+    it is: it holds what the owner recorded, and an empty one in its place would lose it."""
+    try:
+        data = json.loads(ACCESS_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError) as e:
+        return None, f"{home_path(ACCESS_FILE)} could not be read ({e.__class__.__name__})"
+    if isinstance(data, dict) and data.get("version") not in (None, ACCESS_VERSION):
+        return None, f"{home_path(ACCESS_FILE)} is from another version of {PROG} (format {data['version']})"
+    records = data.get("destinations") if isinstance(data, dict) and data.get("version") else None
+    if not isinstance(records, dict) or not all(isinstance(r, dict) and all(isinstance(x, dict) for x in r.values())
+                                                for r in records.values()):
+        return None, f"{home_path(ACCESS_FILE)} is not in the format {PROG} writes"
+    return records, None
+
+
+def access_state(account, owner, updated_at, record, marked):
+    """Whether the destination `account` has an artifact, as far as anyone recorded: claude.ai does not say.
+    `owner` is its Claude Desktop account, `record` the destination's, `marked` whether `artifacts shared` did."""
+    if owner == account:
+        return "owner"
+    state = (record or {}).get("state")
+    if state == "confirmed":
+        same = record.get("updatedAt") == updated_at and record.get("owner") == owner
+        return "confirmed" if same else "recheck"
+    return state if state in ACCESS_STATES else "legacy" if marked else "pending"
+
+
+def access_destination(cfg, name):
+    """The Claude Desktop account of a destination, or an exit that says what is missing."""
+    if not DEFAULT_CARDS.is_dir():
+        die("There is no Claude Desktop here. Artifact access is recorded on the machine where the accounts change.")
+    acc = find_account(cfg, name)
+    if not acc:
+        die(f"No account named '{name}'. See `{PROG} accounts list`.")
+    if not acc.get("desktop_account"):
+        die(f"'{name}' is not linked to a Claude Desktop account. Link it first: {PROG} accounts link {name} "
+            f"<account id>   (the ids are in `{PROG} desktop --list`)")
+    return acc["desktop_account"]
+
+
+def cmd_artifacts_access(args):
+    links = list(dict.fromkeys(args.args))
+    if not (links and args.to and args.state):
+        die(f"Usage: {PROG} artifacts access <link>... --to <account> --state {'|'.join(ACCESS_STATES)}")
+    cfg = load_config()
+    account = access_destination(cfg, args.to)
+    items = load_artifacts()["items"]
+    for link in links:
+        if link not in items:
+            die(f"No artifact matches {link}. See `{PROG} artifacts`. Nothing was recorded.")
+        if item_account(cfg, items[link]) == account:
+            die(f"{link} already belongs to {args.to}. Nothing was recorded.")
+    now = time.time()
+    with Locked():
+        records, why = load_access()
+        if why:
+            die(f"{why}. It was left as it is, and nothing was recorded.")
+        mine = records.setdefault(account, {})
+        for link in links:
+            history = (mine.get(link) or {}).get("history")
+            history = history if isinstance(history, list) else []
+            mine[link] = {"state": args.state, "at": now, "updatedAt": items[link]["updatedAt"],
+                          "owner": item_account(cfg, items[link]),
+                          "history": (history + [[args.state, now]])[-ACCESS_HISTORY:]}
+        write_json(ACCESS_FILE, {"version": ACCESS_VERSION, "destinations": records})
+    say(f"{args.to}: {len(links)} artifact(s) recorded as {args.state}.", "green")
+    return 0
+
+
+def cmd_artifacts_pending(args):
+    if not args.to:
+        die(f"Usage: {PROG} artifacts pending --to <account> [--closed]")
+    cfg, data, now = load_config(), load_artifacts(), time.time()
+    account = access_destination(cfg, args.to)
+    records, why = load_access()
+    if why:
+        die(f"{why}. It was left as it is.")
+    logical = logical_sessions(dashboard_cards(DEFAULT_CARDS)[0], DEFAULT_CARDS)
+    rows = artifact_rows(cfg, data, logical, set(), records, now)
+    todo = [r for r in rows if r["access"][args.to] in TO_SHARE]
+    listed = [r for r in todo if r["open"] or args.closed]
+    email = data["emails"].get(args.to)
+    say(f"To share with {args.to}{f' ({email})' if email else ''}: {len(listed)} artifact(s)"
+        f"{'' if args.closed else f' of sessions active in the last {SESSION_DAYS} days'}", "white")
+    for owner in sorted({r["owner"] for r in listed}):
+        say(f"  published by {owner}", "cyan")
+        for r in (r for r in listed if r["owner"] == owner):
+            say(f"    {r['access'][args.to]:8} {r['title']} · {r['url']}", "yellow")
+    sent = sum(r["access"][args.to] == "sent" for r in rows)
+    if sent:
+        say(f"{sent} marked sent, and not confirmed yet.")
+    if len(todo) > len(listed):
+        say(f"{len(todo) - len(listed)} more in older or archived sessions: add --closed to list them.")
+    say("Artifacts published before `watch` started are not in its index.")
+    if listed:
+        say(f"After sharing on claude.ai: {PROG} artifacts access <link>... --to {args.to} --state sent")
+    return 0
+
+
 def cmd_artifacts(args):
+    if args.action == "access":
+        return cmd_artifacts_access(args)
+    if args.action == "pending":
+        return cmd_artifacts_pending(args)
+    if len(args.args) > 2:
+        die(f"Too many arguments for `artifacts {args.action}`: {' '.join(args.args[2:])}")
+    args.target, args.extra = (args.args + [None, None])[:2]
     data = load_artifacts()
     if args.action == "email":
         if not (args.target and args.extra):
@@ -3612,7 +3746,7 @@ def session_rows(cfg, history, sessions, runs, transcripts, agents, resume, keep
         last = (card.get("lastActivityAt") or 0) / 1000
         if s["archived"]:
             omitted["archived"] += 1
-        elif last < now - SESSION_DAYS * 86400 and cli not in keep:
+        elif not recent_session(s, now) and cli not in keep:
             omitted["older"] += 1
         else:
             chosen.append((last, sid, cli, s))
@@ -3748,29 +3882,62 @@ def dashboard_snapshot(now):
     handoffs = handoff_rows(cfg, pending, resume, by_cli, evidence, now)
     accounts = account_rows(cfg, state, arts["emails"], sessions, now)
     hosts = host_rows(cfg, watch, sessions, now)
-    artifacts = artifact_rows(cfg, arts, logical, {s["id"] for s in sessions})
+    access = None
+    if DEFAULT_CARDS.is_dir():  # elsewhere there is nothing to say: the records live where the accounts change
+        access, why = load_access()
+        if why:
+            warnings.append({"code": "access_unreadable", "detail": why})
+    artifacts = artifact_rows(cfg, arts, logical, {s["id"] for s in sessions}, access, now)
     return {
         "schema_version": SNAPSHOT_SCHEMA, "relay_version": __version__, "generated_at": utc(now), "export": False,
         "sources": sources, "accounts": accounts, "sessions": sessions, "sessions_omitted": omitted,
         "handoffs": handoffs, "hosts": hosts, "artifacts": artifacts,
-        "artifact_counts": {"total": len(artifacts), "pending": sum(not a["shared_at"] for a in artifacts)},
+        "artifact_counts": {"total": len(artifacts), "pending": sum(not a["shared_at"] for a in artifacts),
+                            "by_destination": None if access is None else access_counts(artifacts)},
         "attention": attention_rows(accounts, hosts, sessions, handoffs, warnings, now),
         "usage": None, "usage_coverage": None, "warnings": warnings,
     }
 
 
-def artifact_rows(cfg, arts, logical, shown):
+def recent_session(s, now):
+    """Whether a session is still in use: not archived, and active in the last SESSION_DAYS."""
+    return not s["archived"] and (s["card"].get("lastActivityAt") or 0) / 1000 >= now - SESSION_DAYS * 86400
+
+
+def artifact_rows(cfg, arts, logical, shown, access, now):
     """The artifacts index, with the sessions that list each one, joined by its link and never by title.
-    `open`: one of them has a row, so its artifacts are the ones a move needs first."""
-    listed = {}
+    `shown`: the sessions with a row. `open`: a session still in use lists it, so a move needs it first.
+    `access`: load_access's records, or None when they are not known; then each row's is None."""
+    listed, opened = {}, set()
     for sid, s in logical.items():
         for url in s["card"]["publishedArtifacts"]:
-            listed.setdefault(url, []).append(sid)
-    rows = [{"url": url, "title": i.get("title") or "untitled", "owner": account_label(cfg, i["owner"]),
-             "updated_at": utc(i["updatedAt"] / 1000), "shared_at": utc(number(arts["shared"].get(url))),
-             "sessions": sorted(set(listed.get(url, ())) & shown), "open": bool(set(listed.get(url, ())) & shown)}
-            for url, i in arts["items"].items()]
+            listed.setdefault(url, set()).add(sid)
+            if recent_session(s, now):
+                opened.add(url)
+    linked = [(a["name"], a["desktop_account"]) for a in cfg["accounts"] if a.get("desktop_account")]
+    rows = []
+    for url, i in arts["items"].items():
+        owner = item_account(cfg, i)
+        rows.append({
+            "url": url, "title": i.get("title") or "untitled", "owner": account_label(cfg, owner or i["owner"]),
+            "updated_at": utc(i["updatedAt"] / 1000), "shared_at": utc(number(arts["shared"].get(url))),
+            "sessions": sorted(listed.get(url, set()) & shown), "open": url in opened,
+            "access": None if access is None else {
+                name: access_state(account, owner, i["updatedAt"], access.get(account, {}).get(url),
+                                   url in arts["shared"]) for name, account in linked}})
     return sorted(rows, key=lambda r: r["updated_at"] or "", reverse=True)
+
+
+def access_counts(artifacts):
+    """{destination: {"open", "all"}}: how many artifacts are still to share with each account."""
+    out = {}
+    for a in artifacts:
+        for name, state in (a["access"] or {}).items():
+            n = out.setdefault(name, {"open": 0, "all": 0})
+            if state in TO_SHARE:
+                n["all"] += 1
+                n["open"] += a["open"]
+    return out
 
 
 def redacted(snap):
@@ -3798,7 +3965,7 @@ def redacted(snap):
                             session=ids.get(h["session"])) for h in snap["handoffs"]]
     out["hosts"] = [dict(pick(h, "configured", "last_contact_at", "reachable", "sessions"), name=hosts[h["name"]])
                     for h in snap["hosts"]]
-    out["artifacts"] = [dict(pick(a, "owner", "updated_at", "shared_at", "open"), url=None, title=f"Artifact {n}",
+    out["artifacts"] = [dict(pick(a, "owner", "updated_at", "shared_at", "open", "access"), url=None, title=f"Artifact {n}",
                              sessions=[ids[s] for s in a["sessions"] if s in ids])
                         for n, a in enumerate(snap["artifacts"], 1)]
     out["attention"] = [dict(a, **{k: m[a[k]] for k, m in (("session", ids), ("host", hosts)) if k in a})
@@ -3882,7 +4049,7 @@ nav a[aria-current]{color:var(--fg);border-color:var(--fg)}
 :focus-visible{outline:2px solid var(--fill);outline-offset:2px}main:focus{outline:0}
 .count{font-size:13px;font-weight:500;color:var(--muted)}
 .note{border-radius:10px;padding:12px 16px;background:var(--warn-bg);color:var(--warn);margin-bottom:16px}
-.list{list-style:none;margin:0;padding:0;background:var(--card);border:1px solid var(--line);border-radius:12px}
+.list{list-style:none;margin:0;padding:0;background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
 .list>li{padding:12px 16px;border-top:1px solid var(--line)}
 .list>li:first-child{border-top:0}
 .list>li:has(details){padding-bottom:0}
@@ -3920,6 +4087,11 @@ dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 16px;mar
 dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
 .more{margin-top:12px}.intro{margin-bottom:12px}
 .empty{padding:20px 16px;color:var(--muted)}
+.group{font-size:13px;font-weight:600;color:var(--muted);background:var(--bg)}
+.pick{display:flex;align-items:center;justify-content:center;width:44px;height:44px;margin-left:-12px}
+.pick input{width:20px;height:20px;min-height:0;accent-color:var(--fill)}
+.batch{margin-bottom:12px}.batch .tools{margin-bottom:8px}
+.cmd code{max-height:8.5em;overflow:auto}
 footer{color:var(--muted);font-size:13px;margin-top:32px;border-top:1px solid var(--line);padding-top:12px}
 .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 16px;border-radius:8px}
 @media (max-width:560px){.wrap{padding:20px 14px 48px}nav a{padding:0 8px}nav{gap:0}.tools label{flex:1 1 130px}.tools select{width:100%}}
@@ -4114,10 +4286,11 @@ function refocus(was, ...areas) {
   const again = controls.find(c => c.dataset.key === was.key) || controls[0];
   if (again) again.focus({preventScroll: !was.keyboard});
 }
-function filtered({id, rows, draw, controls, match, noun, order}) {
+function filtered({id, rows, draw, controls, match, noun, order, group, bar}) {
   const f = filters[id] = filters[id] || {};
   const list = h("ul", {className: "list"});
   const count = h("p", {className: "small muted", role: "status"});
+  const tools = h("div", {});
   const more = h("button", {className: "more", onclick: () => {
     const row = limit;
     limit += PAGE;
@@ -4127,13 +4300,17 @@ function filtered({id, rows, draw, controls, match, noun, order}) {
   }}, `Show ${PAGE} more`);
   let limit = PAGE;
   function render() {
-    const was = inUse(list);
+    const was = inUse(tools, list);
     const found = order(rows.filter(r => match(r, f)));
-    list.replaceChildren(...(found.length ? found.slice(0, limit).map(r => draw(r, render)) :
-      [h("li", {className: "empty"}, rows.length ? "Nothing matches these filters." : `No ${noun} to show.`)]));
+    if (bar) tools.replaceChildren(...[bar(found, render)].flat(9).filter(Boolean));  // first: it may clear what the rows show
+    let last;
+    list.replaceChildren(...(found.length ? found.slice(0, limit).flatMap(r => {
+      const head = group && group(r) !== last ? [h("li", {className: "group"}, last = group(r))] : [];
+      return [...head, draw(r, render)];
+    }) : [h("li", {className: "empty"}, rows.length ? "Nothing matches these filters." : `No ${noun} to show.`)]));
     count.textContent = `${plural(found.length, noun)}${found.length < rows.length ? ` of ${rows.length}` : ""}`;
     more.hidden = found.length <= limit;
-    refocus(was, list);
+    refocus(was, tools, list);
   }
   const changed = () => { limit = PAGE; remember(); render(); };
   const inputs = controls.map(c => {
@@ -4143,10 +4320,10 @@ function filtered({id, rows, draw, controls, match, noun, order}) {
       h("input", {type: "checkbox", checked: !!f[c.key], onchange: e => { f[c.key] = e.target.checked; changed(); }}), c.label);
     if (f[c.key] && !c.options.some(o => o[0] === f[c.key])) delete f[c.key];
     return h("label", {}, c.label, h("select", {onchange: e => { f[c.key] = e.target.value; changed(); }},
-      [["", "All"], ...c.options].map(([v, t]) => h("option", {value: v, selected: v === (f[c.key] || "")}, t))));
+      [...(c.required ? [] : [["", "All"]]), ...c.options].map(([v, t]) => h("option", {value: v, selected: v === (f[c.key] || "")}, t))));
   });
   render();
-  return [h("div", {className: "tools"}, inputs), count, list, more];
+  return [h("div", {className: "tools"}, inputs), tools, count, list, more];
 }
 const options = (rows, key, name = x => x) => [...new Set(rows.map(r => r[key] || "?"))].sort()
   .map(v => [v, v === "?" ? "Unassigned" : name(v)]);
@@ -4211,7 +4388,72 @@ function artifactRow(a) {
     a.shared_at ? pill("ok", "✓", "Marked shared") : pill("warn", "…", "Not marked"),
     safe ? h("button", {onclick: () => copy(a.url), "aria-label": `Copy the link of ${a.title}`}, "Copy link") : null));
 }
+
+/* By destination: what this account still has to be given, and the command that records it. */
+const ACCESS = {
+  pending: ["warn", "…", "To share"], recheck: ["warn", "↻", "Changed since confirmed"], legacy: ["warn", "?", "Marked shared, not with whom"],
+  sent: ["info", "→", "Sent"], confirmed: ["ok", "✓", "Confirmed"],
+};
+const TODO = ["pending", "recheck", "legacy"];
+const selected = new Set();
+const quote = s => /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'"'"'`)}'`;
+
+function byDestination(counts) {
+  const f = filters.access = Object.assign({show: "todo", record: "sent"}, filters.access);
+  if (!counts[f.to]) f.to = (D.accounts.find(a => a.is_desktop && counts[a.name]) || {name: Object.keys(counts)[0]}).name;
+  const left = n => counts[n].all ? `${counts[n].open} to share, ${counts[n].all - counts[n].open} older` : "nothing to share";
+  let chosenFor = f.to;
+  const bar = (found, render) => {
+    if (D.export) return null;
+    if (f.to !== chosenFor) selected.clear();  // what was picked for one account is not for another
+    chosenFor = f.to;
+    for (const url of selected) if (!found.some(a => a.url === url)) selected.delete(url);
+    const links = found.map(a => a.url).filter(u => selected.has(u));
+    const email = (D.accounts.find(a => a.name === f.to) || {}).email;
+    const all = found.length > 0 && links.length === found.length;
+    return h("div", {className: "card batch"},
+      h("div", {className: "tools"},
+        h("button", {"data-key": "all", disabled: !found.length, onclick: () => { found.forEach(a => all ? selected.delete(a.url) : selected.add(a.url)); render(); }},
+          all ? "Select none" : `Select all ${found.length}`),
+        email ? h("button", {onclick: () => copy(email), title: email}, `Copy ${f.to}'s email`) : null,
+        h("label", {}, "Record as", h("select", {"data-key": "record", onchange: e => { f.record = e.target.value; remember(); render(); }},
+          [["sent", "Sent"], ["confirmed", "Confirmed"], ["pending", "To share"]].map(([v, t]) => h("option", {value: v, selected: v === f.record}, t))))),
+      links.length ? command(`claude-relay artifacts access ${links.map(quote).join(" ")} --to ${quote(f.to)} --state ${f.record}`) :
+        h("p", {className: "small muted"}, "Share on claude.ai, then select what you shared to get the command that records it."));
+  };
+  const draw = (a, render) => {
+    const from = a.sessions.map(id => byId.get(id)).filter(Boolean).map(nameOf).join(", ");
+    const safe = a.url && a.url.startsWith("https://");
+    return h("li", {}, h("div", {className: "row"},
+      safe ? h("label", {className: "pick"}, h("input", {type: "checkbox", "data-key": `pick ${a.url}`, checked: selected.has(a.url), "aria-label": `Select ${a.title}`,
+        onchange: e => { if (e.target.checked) selected.add(a.url); else selected.delete(a.url); render(); }})) : null,
+      h("div", {className: "grow"},
+        safe ? h("a", {className: "title", href: a.url, target: "_blank", rel: "noopener noreferrer"}, a.title) : h("span", {className: "title"}, a.title),
+        h("div", {className: "small muted"}, from ? `${from} · ` : a.open ? "" : "older or archived session · ", "updated ", when(a.updated_at))),
+      pill(...ACCESS[a.access[f.to]]),
+      safe ? h("button", {onclick: () => copy(a.url), "aria-label": `Copy the link of ${a.title}`}, "Copy link") : null));
+  };
+  return [
+    h("p", {className: "muted intro"}, "claude.ai keeps an artifact in the account that published it, and does not say who has it. This is what was recorded here."),
+    filtered({
+      id: "access", rows: D.artifacts, noun: "artifact", draw, bar, group: a => `Published by ${a.owner}`,
+      controls: [
+        {key: "to", label: "Destination", required: true, options: Object.keys(counts).map(n => [n, `${n}: ${left(n)}`])},
+        {key: "show", label: "Show", options: [["todo", "To share"], ["sent", "Sent"], ["confirmed", "Confirmed"]]},
+        {type: "search", key: "q", label: "Search"},
+        {type: "check", key: "closed", label: "Also older or archived sessions"}],
+      match: (a, x) => {
+        const state = a.access[x.to];
+        return state !== "owner" && (!x.show || (x.show === "todo" ? TODO.includes(state) : state === x.show)) && (x.closed || a.open) &&
+          has(x.q, a.title, a.owner, a.url || "", ...a.sessions.map(id => byId.has(id) ? nameOf(byId.get(id)) : ""));
+      },
+      order: rows => rows.sort((a, b) => a.owner.localeCompare(b.owner) || (b.updated_at || "").localeCompare(a.updated_at || "")),
+    })];
+}
+
 function artifacts() {
+  const counts = D.artifact_counts.by_destination;
+  if (counts && Object.keys(counts).length) return byDestination(counts);
   return [
     h("p", {className: "muted intro"}, "claude.ai keeps an artifact in the account that published it. The mark says someone recorded it as shared, not with whom."),
     filtered({
@@ -4246,6 +4488,7 @@ function age() {
 }
 const problems = D.warnings.filter(w => w.code !== "watch_stale").map(w => ({
   source_unreadable: `Could not read the ${w.detail || "one of the sources"}. What comes from it is missing here.`,
+  access_unreadable: `${w.detail || "The artifact access file cannot be used"}. It was left as it is, and what was shared with each account is not shown.`,
   index_not_saved: "Could not save the dashboard's index, so the next run will be slow again.",
 }[w.code] || w.code));
 app.append(h("div", {className: "wrap"},
@@ -4312,10 +4555,12 @@ def build_parser():
                      help=f"seconds between passes (default {WATCH_INTERVAL})")
 
     art = sub.add_parser("artifacts", help="list published artifacts by owning account; mark them shared")
-    art.add_argument("action", nargs="?", choices=["list", "shared", "email"], default="list")
-    art.add_argument("target", nargs="?", metavar="LINK|ACCOUNT")
-    art.add_argument("extra", nargs="?", metavar="ADDRESS")
+    art.add_argument("action", nargs="?", choices=["list", "shared", "email", "access", "pending"], default="list")
+    art.add_argument("args", nargs="*", metavar="LINK|ACCOUNT|ADDRESS")
     art.add_argument("--all", metavar="ACCOUNT", help="with `shared`: every artifact of this account")
+    art.add_argument("--to", metavar="ACCOUNT", help="with `access` and `pending`: the account that needs the artifacts")
+    art.add_argument("--state", choices=ACCESS_STATES, help="with `access`: what to record for these links")
+    art.add_argument("--closed", action="store_true", help="with `pending`: also the ones of older or archived sessions")
 
     dash = sub.add_parser("dashboard", help="write a page with the accounts, sessions and artifacts; reads only")
     out = dash.add_mutually_exclusive_group()

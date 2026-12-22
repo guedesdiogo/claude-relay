@@ -400,6 +400,27 @@ claude-relay artifacts shared https://claude.ai/...     # mark one artifact shar
 claude-relay artifacts shared --all genesis             # mark every artifact of an account shared
 ```
 
+### Which account has which artifact
+
+`shared` is one mark per artifact and does not say with whom. When you have more than two accounts, record
+it for each destination, on the Mac:
+
+```bash
+claude-relay artifacts pending --to great               # what this account still needs
+claude-relay artifacts access LINK... --to great --state sent        # you shared these with it
+claude-relay artifacts access LINK... --to great --state confirmed   # and it opened them
+```
+
+- `pending` lists the artifacts of sessions that are not archived and were active in the last 14 days, by the
+  account that published them. `--closed` adds the others.
+- `confirmed` turns into `recheck` when the artifact is updated after that. `legacy` means that only the old
+  `shared` mark exists. `--state pending` puts an artifact back on the list.
+- The account must be linked to a Claude Desktop account (`accounts link`). The records follow that account, so
+  renaming it keeps them.
+- These commands only record what you did: sharing is still by hand on claude.ai. The records are in
+  `artifact-access.json`, which nothing can rebuild, so keep it in your backups.
+- The [dashboard](#dashboard)'s Artifacts view does the same with checkboxes and one command to copy.
+
 ---
 
 ## Dashboard
@@ -451,6 +472,8 @@ artifacts. It keeps the account names you chose.
 | `claude-relay desktop [options]` | Move Code-tab sessions to the account Claude Desktop is signed into. |
 | `claude-relay watch [--once] [--interval S]` | Follow usage limits and Claude Desktop account switches (see above). |
 | `claude-relay artifacts [shared LINK \| shared --all NAME \| email NAME ADDRESS]` | Artifacts by owning account and whether they are shared (see [Artifacts index](#artifacts-index)). |
+| `claude-relay artifacts access LINK... --to NAME --state sent\|confirmed\|pending` | Record what you shared with an account (see [Artifacts index](#artifacts-index)). |
+| `claude-relay artifacts pending --to NAME [--closed]` | The artifacts an account still needs. |
 | `claude-relay dashboard [--open \| --json \| --export PATH]` | One page with accounts, sessions and artifacts, only by reading (see [Dashboard](#dashboard)). |
 | `claude-relay service install/uninstall/status` | Run `watch` as a launchd agent (macOS). Log: `~/.config/claude-relay/watch.log`. |
 

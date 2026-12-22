@@ -7,6 +7,10 @@
   whether the sessions that stopped on a limit went on. Unknown values are shown as unknown.
   `--json` prints the same data and `--export PATH` writes a copy without titles, links, emails or paths.
   It starts no `claude`, contacts no host and reads no token.
+- New: `claude-relay artifacts access LINK... --to NAME --state sent|confirmed|pending` records which account
+  was given each artifact, and `artifacts pending --to NAME` lists what an account still needs. The
+  dashboard's Artifacts view picks the destination first and copies one command for the selected ones.
+  `artifacts shared` still works, and shows there as "marked shared, not with whom".
 - The status line records when each usage window was seen, not only the account.
 - `watch` parses a Code-tab card only when the file changed. It used to parse all of them on every pass
   to find the published artifacts. With thousands of sessions that kept a good part of a CPU core busy

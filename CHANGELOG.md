@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- New: `claude-relay dashboard` writes a page with the accounts, the sessions and the artifacts, from files
+  already on this machine. It says which account each session is on, what a new terminal would use, and
+  whether the sessions that stopped on a limit went on. Unknown values are shown as unknown.
+  `--json` prints the same data and `--export PATH` writes a copy without titles, links, emails or paths.
+  It starts no `claude`, contacts no host and reads no token.
+- The status line records when each usage window was seen, not only the account.
 - `watch` parses a Code-tab card only when the file changed. It used to parse all of them on every pass
   to find the published artifacts. With thousands of sessions that kept a good part of a CPU core busy
   all the time.

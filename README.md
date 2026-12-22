@@ -436,6 +436,10 @@ One page, `~/.config/claude-relay/dashboard.html`, says which account each sessi
 terminal would use, which sessions stopped on a limit and whether they went on, and lists the artifacts.
 It is a picture of the moment you ran the command: run it again to update it.
 
+The page is in English and in Brazilian Portuguese, and so is its copy for another device. It opens in the
+browser's language, and the selector at the top changes it at once. The browser remembers what you chose there.
+`claude-relay config language pt-BR` (or `en`) sets the language the next pages open in, whatever the browser's is.
+
 It only reads files that are already on this machine. It starts no `claude`, contacts no host, reads no
 token and moves nothing, so it uses no tokens. The first run reads every Code-tab card, which can take a
 while with thousands of sessions; the next ones read only what changed.
@@ -532,6 +536,7 @@ with many gigabytes; after that it goes on from where it stopped. It uses no tok
 | `notify` | `true` | macOS notification when an account switch happens. |
 | `follow_desktop` | `true` | `run` uses the account Claude Desktop uses (published by `watch`) and moves with it; `desktop` and `watch` point `claude.env` and Claude Code's own login at it. Off: claude-relay leaves the login as it is. |
 | `desktop_backups` | `5` | How many copies of the card folder `desktop` keeps, counting the one it just made. It deletes the older ones. `0` = keep them all. |
+| `language` | `auto` | The language the [dashboard](#dashboard) opens in: `en`, `pt-BR`, or `auto` for the browser's. The rest of claude-relay is in English. |
 | `resume_prompt` | *(see `config`)* | What `watch`'s resume task sends to each session that stopped on the limit. |
 
 Files live in `~/.config/claude-relay/` (or `$XDG_CONFIG_HOME/claude-relay`, or

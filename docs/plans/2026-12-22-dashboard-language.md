@@ -115,7 +115,7 @@ footer. For that:
 - The view is in the address and the filters are in `filters`, so both stay, and so do the artifacts picked.
 - How many rows a list shows moves from a local of `filtered` to an object by list id. Going to another view clears it,
   as today.
-- `draw()` notes which `<details>` of the view are open and opens the same ones, by their order, which does not change.
+- `draw()` notes which `<details>` of the view are open and opens the same ones, by the `data-id` of each.
 - The notice of an old page is emptied before `age()`, which writes it.
 
 ### Texts that Python writes
@@ -143,7 +143,7 @@ one function per kind translates its display, and the search looks at what is di
 | Function | Translates |
 |---|---|
 | `accountName` | `unlinked <id>`: a real account's name has no space (`NAME_RE`) |
-| `projectName`, `hostName`, `titleOf` | `Project N`, `Host N`, `Artifact N`, only in the export, where every one is made by Python |
+| `alias`, used by the two below and for projects | `Project N`, `Host N`, `Artifact N`, only in the export, where every one is made by Python |
 | `hostName` | `local` |
 | `titleOf` | `untitled`; an artifact really called that shows translated too, which does no harm |
 | `t("source." + name)` | the six names of `sources[]` |

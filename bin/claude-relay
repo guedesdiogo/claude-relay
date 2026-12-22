@@ -405,18 +405,38 @@ def account_block(name, state, threshold, now=None):
     return None
 
 
-def choose_account(cfg, state, exclude=(), prefer=None):
-    names = [a["name"] for a in cfg["accounts"]]
-    if not names:
-        return None
-    start = prefer if prefer in names else (state.get("active") if state.get("active") in names else names[0])
-    i = names.index(start)
-    for name in names[i:] + names[:i]:
-        if name in exclude:
+def next_accounts(cfg, state, exclude=(), desktop=None, folders=(), now=None):
+    """The accounts to go to when the one in use stops, the best first, as the state names them (an account with no
+    name by its id): the active one, then the least used week, then the ones never measured. A tie follows the
+    configured order. A blocked account is left out.
+    Without `desktop` it answers for `run`. With it, for Claude Desktop, which is on the account `desktop` and has
+    a login of its own: an account whose token was refused comes after those, and the ids in `folders` (the card
+    folders) that have no name come last. When `desktop` has no name either, an account that is not linked is
+    left out, because it may be that one."""
+    now = now or time.time()
+    marks, usage = state.get("exhausted") or {}, state.get("usage") or {}
+    unnamed = bool(desktop) and not find_account(cfg, desktop)
+    ranks = {}
+    for a in cfg["accounts"]:
+        name = a["name"]
+        if name in exclude or name == desktop or (unnamed and not a.get("desktop_account")):
             continue
-        if account_block(name, state, cfg["threshold"]) is None:
-            return name
-    return None
+        block = account_block(name, state, cfg["threshold"], now)
+        refused = bool(desktop and block and block[0] == TOKEN_REJECTED)
+        if refused:  # that mark hides the usage
+            block = account_block(name, {"usage": usage}, cfg["threshold"], now)
+        if block is None:
+            week = usage_window(usage.get(name) or {}, "seven_day", now)  # one that has reset counts as unused
+            ranks[name] = (refused, name != state.get("active"), week["state"] == "never", week["used"] or 0)
+    others = [f for f in folders if desktop and f != desktop and desktop_key(cfg, f) == f
+              and (exhausted_until(marks.get(f)) or 0) <= now]
+    return sorted(ranks, key=ranks.get) + sorted(others)
+
+
+def choose_account(cfg, state, exclude=(), prefer=None):
+    """The account for `run`: `prefer` while it can be used, else the next one; None when every one is blocked."""
+    names = next_accounts(cfg, state, exclude)
+    return prefer if prefer in names else next(iter(names), None)
 
 
 DESKTOP_FRESH = 600  # `watch` publishes every 30 s; an older value means it stopped (or the Mac sleeps)
@@ -2619,15 +2639,12 @@ def session_account(versions, signed_in):
     return next(account for account, v in versions.items() if v == newest)
 
 
-def next_desktop_account(cfg, cards_root, current, exhausted, now):
-    candidates = [a["desktop_account"] for a in cfg["accounts"] if a.get("desktop_account")]
-    if cards_root.is_dir():
-        candidates += sorted(p.name for p in cards_root.iterdir() if p.is_dir())
-    for account in dict.fromkeys(candidates):
-        name = desktop_key(cfg, account)
-        if account != current and (exhausted_until(exhausted.get(name)) or 0) <= now:
-            return name
-    return None
+def card_folders(cards_root):
+    """The ids of the accounts with a card folder; none when there is no folder to read."""
+    try:
+        return [p.name for p in cards_root.iterdir() if p.is_dir()]
+    except OSError:
+        return []
 
 
 def write_resume_list(cfg, account, dest, pending):
@@ -2873,9 +2890,15 @@ def watch_pass(cfg):
         msg = f"{name} {mark['reason']} until {fmt_time(mark['until'])}."
         wsay(msg, "yellow")
         if owner == account:
-            nxt = next_desktop_account(cfg, DEFAULT_CARDS, account, marks, now)
-            notify(cfg, "claude-relay", msg + (f" Sign Claude Desktop in to {nxt}; claude-relay will move your "
-                                               "sessions." if nxt else " No other Claude Desktop account is free."))
+            after = load_state()  # as this pass will leave it, so the dashboard names the same account
+            merge_marks(after, merged)
+            if active and find_account(cfg, active):
+                after["active"] = active
+            nxt = next(iter(next_accounts(cfg, after, desktop=desktop_key(cfg, account),
+                                          folders=card_folders(DEFAULT_CARDS), now=now)), None)
+            notify(cfg, "claude-relay", msg + (f" Sign Claude Desktop in to {account_label(cfg, nxt)}; claude-relay "
+                                               "will move your sessions." if nxt else
+                                               " No other Claude Desktop account is free."))
     if new_marks:  # let the hosts' `claude-relay run` switch now rather than on the next pass
         for host in results:
             if host != "local":
@@ -3769,11 +3792,14 @@ def answered_since(name, state, threshold, evidence, now):
     return reply if reply > stopped + MARK_GRACE else None
 
 
-def account_rows(cfg, state, emails, sessions, evidence, now):
+def account_rows(cfg, state, emails, sessions, evidence, folders, now):
+    """`next_rank`: the place in next_accounts, 1 for the next account; None for one that is left out. With no
+    Claude Desktop account known, it is the order of `run`."""
     fresh = now - (number(state.get("desktop_at")) or 0) <= DESKTOP_FRESH
     desktop = state.get("desktop")  # an account's id when it had no name at `watch`'s last pass
     current = desktop_key(cfg, desktop) if isinstance(desktop, str) else None
     following = choose_account(cfg, state, prefer=desktop_candidate(cfg, state))
+    coming = [account_label(cfg, name) for name in next_accounts(cfg, state, desktop=current, folders=folders, now=now)]
     rows = []
     for a in cfg["accounts"]:
         name = a["name"]
@@ -3793,13 +3819,16 @@ def account_rows(cfg, state, emails, sessions, evidence, now):
             "windows": windows, "email": emails.get(name)})
     known = {r["name"] for r in rows}
     current = account_label(cfg, current) if current and current not in known else None
-    for name in sorted(({s["account"] for s in sessions if s["account"]} | ({current} if current else set())) - known):
+    # The next account gets a row even when it has no name and no recent session.
+    for name in sorted(({s["account"] for s in sessions if s["account"]} | ({current} if current else set())
+                        | set(coming[:1])) - known):
         rows.append({"name": name, "configured": False, "linked": False,
                      "is_desktop": (fresh or None) if name == current else False,
                      "is_shell": False, "is_next_run": False, "status": "unknown", "reason": None, "until": None,
                      "answered_at": None, "windows": {key: usage_window({}, key, now) for key, _ in WINDOWS}, "email": None})
     for r in rows:
         mine = [s for s in sessions if s["account"] == r["name"]]
+        r["next_rank"] = coming.index(r["name"]) + 1 if r["name"] in coming else None
         r["sessions"] = {st: n for st in SESSION_STATES for n in [sum(s["state"] == st for s in mine)] if n}
         r["last_active_at"] = max((s["last_activity_at"] for s in mine if s["last_activity_at"]), default=None)
     return rows
@@ -4368,7 +4397,8 @@ def cmd_observe_report(args):
 
 def dashboard_snapshot(now):
     """Everything the dashboard shows, as plain data; docs/plans/2026-12-21-dashboard-and-history.md lists the
-    fields, and 2026-12-22-dashboard-timeline.md the two it added. A value that is not known is None."""
+    fields, 2026-12-22-dashboard-timeline.md the two it added and 2026-12-22-one-next-account.md `next_rank`.
+    A value that is not known is None."""
     sources = [source("config", CONFIG_FILE), source("state", STATE_FILE), source("resume list", RESUME_FILE),
                source("artifacts index", ARTIFACTS_FILE), source("Claude Desktop cards", DEFAULT_CARDS, folder=True),
                source("transcripts", DEFAULT_PROJECTS, folder=True)]
@@ -4401,7 +4431,7 @@ def dashboard_snapshot(now):
     by_cli = {str(s["card"].get("cliSessionId") or "").lower(): sid for sid, s in logical.items()
               if not s["archived"]}
     handoffs = handoff_rows(cfg, pending, resume, by_cli, evidence, now)
-    accounts = account_rows(cfg, state, arts["emails"], sessions, evidence, now)
+    accounts = account_rows(cfg, state, arts["emails"], sessions, evidence, card_folders(DEFAULT_CARDS), now)
     hosts = host_rows(cfg, watch, sessions, now)
     access = None
     if DEFAULT_CARDS.is_dir():  # elsewhere there is nothing to say: the records live where the accounts change
@@ -4490,8 +4520,8 @@ def redacted(snap):
     out = pick(snap, "schema_version", "relay_version", "generated_at", "sessions_omitted", "artifact_counts")
     out["export"] = True
     out["sources"] = [pick(s, "name", "status", "observed_at") for s in snap["sources"]]
-    out["accounts"] = [pick(a, "name", "configured", "linked", "is_desktop", "is_shell", "is_next_run", "status", "reason",
-                            "until", "answered_at", "windows", "sessions", "last_active_at") for a in snap["accounts"]]
+    out["accounts"] = [pick(a, "name", "configured", "linked", "is_desktop", "is_shell", "is_next_run", "next_rank", "status",
+                            "reason", "until", "answered_at", "windows", "sessions", "last_active_at") for a in snap["accounts"]]
     out["sessions"] = [dict(pick(s, "short", "origin", "state", "state_reason", "last_activity_at", "evidence_at",
                                  "account", "account_confidence", "model", "effort", "starred", "artifacts"),
                             id=ids[s["id"]], title=None, project=projects.get(s["project"]), host=hosts[s["host"]])
@@ -5496,13 +5526,14 @@ const because = (a, ...keys) => !free(a) && !!a.reason && keys.includes(a.reason
 const token = a => because(a, "block.token"), atLimit = a => !free(a) && !because(a, "block.token", "block.billing");
 const reasonOf = a => said(a.reason) || t("account.at_limit");
 const byReturn = (a, b) => atLimit(b) - atLimit(a) || (a.until || "9").localeCompare(b.until || "9");
-/* The one in use; those with no block, the least used week first and the ones not measured last; the blocked ones. */
-const ranked = () => [...D.accounts].sort((a, b) => inUse(b) - inUse(a) || free(b) - free(a) || b.configured - a.configured ||
-  (free(a) ? (weekOf(a) === null) - (weekOf(b) === null) || weekOf(a) - weekOf(b) : token(b) - token(a) || byReturn(a, b)));
+/* The one in use; the ones to go to next, in the order Python gives them; the ones left out, by when they are back. */
+const turn = a => a.next_rank || D.accounts.length + 1;
+const ranked = () => [...D.accounts].sort((a, b) => inUse(b) - inUse(a) || turn(a) - turn(b) || free(b) - free(a) ||
+  b.configured - a.configured || token(b) - token(a) || byReturn(a, b));
 function answer() {
-  const rows = ranked().filter(a => a.configured || inUse(a)), current = rows.find(inUse);
+  const rows = ranked().filter(a => a.configured || inUse(a) || a.next_rank), current = rows.find(inUse);
   const able = a => free(a) || !!current && token(a);  // without Claude Desktop there is only `claude-relay run`
-  const next = rows.find(a => a !== current && able(a)), blocked = rows.filter(a => !able(a)).sort(byReturn);
+  const next = rows.find(a => a.next_rank === 1), blocked = rows.filter(a => !able(a)).sort(byReturn);
   const kind = !rows.length ? "none" : !current ? (next ? "run" : "wait") : current.is_desktop === null ? "stale" :
     able(current) || answers(current) ? "stay" : next ? "switch" : "wait";
   return {current, next, blocked, kind};
@@ -5518,7 +5549,7 @@ function opening() {
   const [first, then] = blocked, other = blocked.find(a => a !== current && atLimit(a));
   const known = {
     none: () => [t("say.no_account"), t("say.no_account_sub"), copyCommand("claude-relay accounts add <name>")],
-    run: () => [t("say.run", {account: name(D.accounts.find(a => a.is_next_run) || next)}), t("say.run_sub"),
+    run: () => [t("say.run", {account: name(next)}), t("say.run_sub"),
       copyCommand("claude-relay run")],
     stale: () => [t("say.stale", {account: name(current)}), t("say.stale_sub"), copyCommand("claude-relay service status")],
     stay: () => [

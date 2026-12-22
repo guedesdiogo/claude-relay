@@ -11,6 +11,9 @@
   was given each artifact, and `artifacts pending --to NAME` lists what an account still needs. The
   dashboard's Artifacts view picks the destination first and copies one command for the selected ones.
   `artifacts shared` still works, and shows there as "marked shared, not with whom".
+- New: `claude-relay observe refresh` counts the tokens of each request in the transcripts of the last 14 days,
+  and `observe report` and the dashboard's Usage view group them by account, project, model, host and activity.
+  It reads only this machine and keeps no text. They are tokens, not a share of a subscription.
 - The status line records when each usage window was seen, not only the account.
 - `watch` parses a Code-tab card only when the file changed. It used to parse all of them on every pass
   to find the published artifacts. With thousands of sessions that kept a good part of a CPU core busy

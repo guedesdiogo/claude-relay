@@ -37,6 +37,7 @@ account, so you can go from account A to B and back as often as you like.
 - [SSH servers](#ssh-servers)
 - [Artifacts index](#artifacts-index)
 - [Dashboard](#dashboard)
+- [Token history](#token-history)
 - [Commands](#commands)
 - [Settings](#settings)
 - [How it works](#how-it-works)
@@ -455,6 +456,31 @@ artifacts. It keeps the account names you chose.
 
 ---
 
+## Token history
+
+```bash
+claude-relay observe refresh               # read what is new in the transcripts of the last 14 days
+claude-relay observe report --days 7       # tokens by account, project, model, host and activity
+claude-relay observe report --json         # the same, for a script
+```
+
+Claude Code writes the tokens of each request in its transcripts. `refresh` adds them up in
+`~/.config/claude-relay/history.sqlite3`, and the dashboard's Usage view shows them for 24 hours, 7 and 14 days.
+Only `refresh` reads the transcripts. The first time it reads all of the last 14 days, which can take minutes
+with many gigabytes; after that it goes on from where it stopped. It uses no tokens.
+
+- **Each request counts once**, although Claude Code repeats it in the transcript. When the copies do not agree,
+  the request is left out and counted apart.
+- **The account is inferred** from when each one was signed in to Claude Desktop. It is "Unassigned" for the first
+  30 minutes after a switch, before `watch` started, and for sessions outside Claude Desktop.
+- **Hosts** are covered through the copies Claude Desktop keeps on this machine. Sessions started in a terminal on
+  a host are not measured, and the report says how many sessions have subagents missing.
+- **These are tokens, not a share of a subscription.** claude-relay does not turn one into the other.
+- **Nothing of the conversation is kept:** only times, counts, the model, the session's id, the folder's name, the
+  host and the kind of activity. Counts older than 14 days are deleted.
+
+---
+
 ## Commands
 
 | Command | What it does |
@@ -474,6 +500,7 @@ artifacts. It keeps the account names you chose.
 | `claude-relay artifacts [shared LINK \| shared --all NAME \| email NAME ADDRESS]` | Artifacts by owning account and whether they are shared (see [Artifacts index](#artifacts-index)). |
 | `claude-relay artifacts access LINK... --to NAME --state sent\|confirmed\|pending` | Record what you shared with an account (see [Artifacts index](#artifacts-index)). |
 | `claude-relay artifacts pending --to NAME [--closed]` | The artifacts an account still needs. |
+| `claude-relay observe refresh` / `observe report [--days N] [--json]` | Count the tokens in this machine's transcripts (see [Token history](#token-history)). |
 | `claude-relay dashboard [--open \| --json \| --export PATH]` | One page with accounts, sessions and artifacts, only by reading (see [Dashboard](#dashboard)). |
 | `claude-relay service install/uninstall/status` | Run `watch` as a launchd agent (macOS). Log: `~/.config/claude-relay/watch.log`. |
 

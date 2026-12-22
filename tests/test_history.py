@@ -1,0 +1,264 @@
+"""Tests for `claude-relay observe`: token counts by request, read once from the transcripts on this machine."""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import unittest
+
+from test_dashboard import DAY, DashHome, epoch, relay
+from test_relay import CLI
+from test_watch import iso
+
+HOUR = 3600
+SECRET = "never-keep-this-text"
+
+
+def line(rid, at, output=10, tools=(), session=None, usage=None, **extra):
+    """One block of a request, as Claude Code writes it."""
+    content = [{"type": "text", "text": SECRET}] + [
+        {"type": "tool_use", "name": n, "input": {"command": c, "file_path": f"/{SECRET}"}}
+        for n, c in (t if isinstance(t, tuple) else (t, "") for t in tools)]
+    use = {"input_tokens": 2, "output_tokens": output, "cache_read_input_tokens": 1000,
+           "cache_creation_input_tokens": 50, "service_tier": "standard"}
+    e = {"type": "assistant", "timestamp": iso(at), "requestId": rid, "entrypoint": "claude-desktop",
+         "cwd": "/Users/x/tool", "uuid": f"{rid}-{output}",
+         "message": {"id": f"msg_{rid}", "model": "claude-opus-5-6", "content": content, "usage": dict(use, **(usage or {}))}}
+    if session:
+        e["sessionId"] = session
+    e.update(extra)
+    return e
+
+
+class HistoryCase(unittest.TestCase):
+    def setUp(self):
+        self.h = DashHome()
+        self.now = self.h.now
+        self.h.config("work", "home", remotes=["devbox"])
+        self.h.watch_state("home", [[self.now - 20 * DAY, "acct-work"], [self.now - 2 * DAY, "acct-home"]])
+        self.root = self.h.projects.parent
+
+    def tearDown(self):
+        self.h.cleanup()
+
+    def put(self, path, *entries, mode="w", raw=""):
+        path = self.root / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, mode) as f:
+            f.write("".join(json.dumps(e) + "\n" for e in entries) + raw)
+        return path
+
+    def refresh(self):
+        r = self.h.relay("observe", "refresh")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def report(self, days=14):
+        r = self.h.relay("observe", "report", "--days", str(days), "--json")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout)
+
+    def total(self, days=14):
+        self.refresh()
+        t = self.report(days)["totals"]
+        return t["requests"], t["output"]
+
+    def by(self, group, days=14):
+        self.refresh()
+        return {row["key"]: row["requests"] for row in self.report(days)["by"][group]}
+
+    def rows(self):
+        db = sqlite3.connect(str(self.h.relay_home / "history.sqlite3"))
+        try:
+            return {r[0]: r for r in db.execute("SELECT id, session, host, project, conflict FROM requests")}
+        finally:
+            db.close()
+
+
+class CountTests(HistoryCase):
+    def test_a_request_counts_once_however_often_it_is_read(self):
+        t = self.now - HOUR
+        self.put("a/s1.jsonl", line("r1", t, 5), line("r1", t + 1, 40), line("r1", t + 1, 40), line("r2", t + 5, 7))
+        for _ in range(3):
+            self.assertEqual(self.total(), (2, 47))
+        totals = self.report()["totals"]
+        self.assertEqual((totals["input"], totals["cache_read"], totals["cache_write"]), (4, 2000, 100))
+        self.assertEqual((self.h.relay_home / "history.sqlite3").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.h.called(), [])
+
+    def test_it_goes_on_from_the_last_whole_line(self):
+        t = self.now - HOUR
+        half = json.dumps(line("r2", t, 9))
+        self.put("a/s1.jsonl", line("r1", t, 5), raw=half[:60])
+        self.assertEqual(self.total(), (1, 5))
+        self.put("a/s1.jsonl", mode="a", raw=half[60:] + "\n")
+        self.assertEqual(self.total(), (2, 14))
+        self.put("a/s1.jsonl", line("r3", t, 100), mode="a")
+        self.assertIn("1 file", self.refresh())
+        self.assertIn("0 files", self.refresh())
+        self.assertEqual(self.total(), (3, 114))
+
+    def test_a_file_that_shrank_or_was_replaced_is_read_again(self):
+        t = self.now - HOUR
+        path = self.put("a/s1.jsonl", line("r1", t, 5), line("r2", t, 5), line("r3", t, 5))
+        self.assertEqual(self.total(), (3, 15))
+        self.put("a/s1.jsonl", line("r1", t, 5))  # shorter: what was counted happened anyway
+        self.assertEqual(self.total(), (3, 15))
+        other = self.put("a/new", line("r1", t, 5), line("r4", t, 1), line("r5", t, 1), line("r6", t, 1))
+        os.replace(other, path)
+        self.assertEqual(self.total(), (6, 18))
+        self.put("a/s1.jsonl", *[line(f"w{i}", t, 1) for i in range(9)])  # written over in place, and longer
+        self.assertEqual(self.total(), (15, 27))
+
+    def test_a_request_that_does_not_add_up_is_left_out(self):
+        t = self.now - HOUR
+        self.put("a/s1.jsonl", line("r1", t, 5), line("r1", t, 5, usage={"input_tokens": 900}), line("r2", t, 7))
+        self.assertEqual(self.total(), (1, 7))
+        self.assertEqual(self.report()["coverage"]["conflicts"], 1)
+
+    def test_a_fork_does_not_count_its_parent_again(self):
+        t = self.now - HOUR
+        self.put("a/bbb.jsonl", line("r1", t), line("r2", t))
+        self.refresh()
+        self.put("a/aaa.jsonl", line("r1", t), line("r3", t))
+        self.refresh()
+        self.assertEqual({k: r[1] for k, r in self.rows().items()}, {"r1": "aaa", "r2": "bbb", "r3": "aaa"})
+
+    def test_lines_that_are_not_a_request(self):
+        t = self.now - HOUR
+        synthetic = line("r1", t)
+        synthetic["message"]["model"] = "<synthetic>"
+        no_id = line(None, t)
+        del no_id["requestId"], no_id["message"]["id"]
+        only_message = line(None, t, 3)
+        del only_message["requestId"]
+        quoted = {"type": "user", "timestamp": iso(t), "message": {"content": '"usage" "assistant"'}, "usage": {}}
+        self.put("a/s1.jsonl", synthetic, no_id, only_message, quoted, raw='{"type":"assistant","usage" broken\n')
+        self.assertEqual(self.total(), (1, 3))
+        self.assertEqual(self.report()["coverage"]["without_id"], 1)
+
+    def test_nothing_of_the_conversation_is_kept(self):
+        self.put("a/s1.jsonl", line("r1", self.now - HOUR, tools=[("Bash", f"cat {SECRET}"), "Read"]))
+        self.refresh()
+        self.assertNotIn(SECRET.encode(), (self.h.relay_home / "history.sqlite3").read_bytes())
+
+    def test_old_requests_leave(self):
+        self.put("a/s1.jsonl", line("r1", self.now - 15 * DAY), line("r2", self.now - 13 * DAY), line("r3", self.now - HOUR))
+        self.refresh()
+        self.assertEqual(sorted(self.rows()), ["r2", "r3"])
+        self.assertEqual((self.report(14)["totals"]["requests"], self.report(1)["totals"]["requests"]), (2, 1))
+
+
+class GroupTests(HistoryCase):
+    def test_accounts_come_from_the_sign_in_history(self):
+        n = self.now
+        self.put("a/s1.jsonl", line("old", n - 13 * DAY), line("work", n - 3 * DAY),
+                 line("grace", n - 2 * DAY + 60), line("home", n - DAY), line("cli", n - DAY, entrypoint="cli"))
+        self.put("a/s2.jsonl", {"type": "derived-from", "sessions": [{"via": "subprocess"}]}, line("sub", n - DAY))
+        agent = line("agent", n - DAY)
+        self.put("a/s2/subagents/agent-1.jsonl", agent)  # of a subprocess: not Claude Desktop's token either
+        self.assertEqual(self.by("account"), {"work": 2, "home": 1, None: 4})
+        self.assertEqual(self.report()["coverage"]["unassigned"], 4)
+
+    def test_before_the_history_nobody_is_guessed(self):
+        self.h.watch_state("home", [[self.now - DAY, "acct-home"]])
+        self.put("a/s1.jsonl", line("r1", self.now - 2 * DAY), line("r2", self.now - DAY + 60))
+        self.assertEqual(self.by("account"), {None: 1, "home": 1})  # the first entry is not a switch
+
+    def test_sign_ins_are_kept_beyond_what_watch_keeps(self):
+        self.refresh()
+        self.h.watch_state("home", [[self.now - DAY, "acct-home"]])  # watch dropped the older ones
+        self.put("a/s1.jsonl", line("r1", self.now - 3 * DAY), line("r2", self.now - 12 * HOUR))
+        self.assertEqual(self.by("account"), {"work": 1, "home": 1})
+
+    def test_hosts_projects_and_subagents(self):
+        t = self.now - HOUR
+        self.h.session("home", "r1", sshConfig={"sshHost": "devbox"}, originCwd="/srv/api", subagentsTruncatedFor="r1")
+        self.h.session("home", "s1", originCwd="/Users/x/site")
+        self.put("ssh-1/r1.jsonl", line("a", t))
+        self.put("ssh-1/agent-1.jsonl", line("b", t, session="r1"))
+        self.put("ssh-2/r9.jsonl", line("c", t))  # a copy with no card: which host is not known
+        self.put("a/s1.jsonl", line("d", t))
+        self.put("a/s1/subagents/agent-2.jsonl", line("e", t, session="s1"))
+        self.put("a/s3.jsonl", line("f", t))
+        self.assertEqual(self.by("host"), {"devbox": 2, "local": 3, None: 1})
+        self.assertEqual(self.by("project"), {"api": 2, "site": 2, "tool": 2})
+        self.assertEqual(self.by("origin"), {"session": 4, "subagent": 2})
+        self.assertEqual({r[1] for r in self.rows().values()}, {"r1", "r9", "s1", "s3"})
+        self.assertEqual(self.report()["coverage"]["partial_sessions"], 1)
+
+    def test_each_request_has_one_activity(self):
+        cases = {"test": [("Bash", "cd x && python3 -m unittest discover"), "Edit"], "edit": ["Read", "Edit"], "agent": ["Agent", "Read"],
+                 "shell": [("Bash", "ls -la testing"), "Read"], "web": ["WebSearch"], "mcp": ["mcp__x__y"], "read": ["Grep"],
+                 "other": ["Skill"], "reply": []}
+        t = self.now - HOUR
+        self.put("a/s1.jsonl", *[line(k, t, tools=v) for k, v in cases.items()])
+        self.assertEqual(self.by("activity"), dict.fromkeys(cases, 1))
+
+    def test_what_counts_as_a_check(self):
+        for command in ("npm test", "bun run test:unit", "pytest -q", "cargo test", "go vet ./...", "npx tsc --noEmit",
+                        "ruff check .", "make check", "(cd tests && python3 -m unittest -v)", "FOO=1 yarn lint"):
+            self.assertTrue(relay.is_check(command), command)
+        for command in ("git commit -m 'fix the test'", "cat pytest.ini", "ls tests", "echo lint", "grep -r test .", ""):
+            self.assertFalse(relay.is_check(command), command)
+
+
+class CommandTests(HistoryCase):
+    def test_the_report_says_what_is_missing(self):
+        r = self.h.relay("observe", "report")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("claude-relay observe refresh", r.stderr)
+        self.assertIsNone(self.h.snapshot()["usage"])
+        self.put("a/s1.jsonl", line("r1", self.now - HOUR, 1234567))
+        self.refresh()
+        out = self.h.relay("observe", "report").stdout
+        for text in ("7 days", "home", "tool", "claude-opus-5-6", "1.2M", "not a share of any subscription"):
+            self.assertIn(text, out)
+        for days in ("0", "15", "x"):
+            r = self.h.relay("observe", "report", "--days", days)
+            self.assertNotEqual(r.returncode, 0)
+
+    def test_the_dashboard_shows_it_and_does_not_refresh_it(self):
+        self.put("a/s1.jsonl", line("r1", self.now - HOUR))
+        self.refresh()
+        self.put("a/s1.jsonl", line("r2", self.now - HOUR), mode="a")
+        before = self.h.digest()
+        snap = self.h.snapshot()
+        self.assertEqual([(u["days"], u["totals"]["requests"]) for u in snap["usage"]], [(1, 1), (7, 1), (14, 1)])
+        self.assertAlmostEqual(epoch(snap["usage_coverage"]["refreshed_at"]), self.now, delta=60)
+        self.assertEqual(self.h.digest(), before)
+        out = self.h.root / "x.html"
+        self.assertEqual(self.h.relay("dashboard", "--export", str(out)).returncode, 0)
+        page = out.read_text()
+        self.assertNotIn('"key":"tool"', page)
+        self.assertIn('"key":"Project 1"', page)
+
+    def test_a_database_it_cannot_use(self):
+        path = self.h.relay_home / "history.sqlite3"
+        db = sqlite3.connect(str(path))
+        db.execute("PRAGMA user_version = 99")
+        db.close()
+        for content in (path.read_bytes(), b"not a database" * 100):
+            path.write_bytes(content)
+            for command in ("refresh", "report"):
+                r = self.h.relay("observe", command)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("history.sqlite3", r.stderr)
+            snap = self.h.snapshot()
+            self.assertIsNone(snap["usage"])
+            self.assertIn("history_unavailable", [w["code"] for w in snap["warnings"]])
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_without_sqlite(self):
+        (self.h.root / "blocked").mkdir()
+        (self.h.root / "blocked" / "sqlite3.py").write_text("raise ImportError('no sqlite3 here')\n")
+        env = dict(self.h.env(), PYTHONPATH=str(self.h.root / "blocked"))
+        r = subprocess.run([sys.executable, str(CLI), "observe", "refresh"], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("sqlite3", r.stderr)
+        r = subprocess.run([sys.executable, str(CLI), "dashboard", "--json"], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

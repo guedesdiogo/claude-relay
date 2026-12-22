@@ -102,6 +102,7 @@ DEFAULT_CONFIG = {
     "follow_desktop": True,       # `run` uses the account Claude Desktop uses (published by `watch`)
     "desktop_backups": 5,         # copies of the card folder `desktop` keeps; 0 = all. `watch` tries a move up to
                                   # RESTORE_ATTEMPTS times and each try makes one, so keep more than that
+    "language": "auto",           # of the dashboard: one of LANGUAGES, or "auto" for the browser's
     "resume_prompt": ("This session stopped when its Claude account hit its usage limit, and claude-relay "
                       "moved it to another account. Background tasks and notifications from that time may "
                       "be lost, so check the real state first. Continue exactly where you left off."),
@@ -754,7 +755,7 @@ def cmd_reset(args):
 
 CONFIG_KEYS = {
     "threshold": int, "continue_prompt": str, "cooldown_minutes": int, "claude_bin": str, "notify": None,
-    "follow_desktop": None, "desktop_backups": int, "resume_prompt": str,
+    "follow_desktop": None, "desktop_backups": int, "language": str, "resume_prompt": str,
 }
 
 
@@ -779,6 +780,10 @@ def cmd_config(args):
             v = int(args.value)
             if v < 0:
                 die("desktop_backups must be 0 (keep them all) or more.")
+        elif args.key == "language":
+            v = {x.lower(): x for x in ("auto",) + LANGUAGES}.get(args.value.lower())
+            if v is None:
+                die("language must be auto, en or pt-BR.")
         elif CONFIG_KEYS[args.key] is None:  # on/off settings
             v = args.value.lower() in ("1", "true", "yes", "on")
         else:
@@ -4466,22 +4471,54 @@ def redacted(snap):
 EXPORT_MARK = '<meta name="generator" content="claude-relay dashboard export">'
 
 
-def dashboard_html(snap):
+def sentence(text, prefix):
+    """The key and the values of a sentence this program wrote in English, for the page to say it in its language.
+    `prefix`: of the keys in DASHBOARD_TEXTS that can match. Any other text comes back as it is."""
+    for key, (english, _) in DASHBOARD_TEXTS.items():
+        if key.startswith(prefix) and isinstance(text, str):
+            pattern = re.sub(r"\\{(\w+)\\}", r"(?P<\1>.+)", re.escape(english))
+            m = re.fullmatch(pattern, text, re.S)
+            if m:
+                return {"key": key, "values": m.groupdict()}
+    return text
+
+
+def page_data(snap):
+    """The snapshot as the page gets it: the sentences written here go as keys. `--json` keeps them in English."""
+    return dict(
+        snap,
+        accounts=[dict(a, reason=sentence(a["reason"], "block.")) for a in snap["accounts"]],
+        warnings=[dict(w, detail=sentence(w["detail"], "detail.")) for w in snap["warnings"]],
+        usage=snap["usage"] and [dict(u, coverage=dict(u["coverage"], notes=[
+            sentence(n, "note.") for n in u["coverage"]["notes"]])) for u in snap["usage"]])
+
+
+def dashboard_html(snap, language):
+    """The page, with its data and its texts. `language`: the setting; one that is not known counts as "auto"."""
     def sha(text):
         return base64.b64encode(hashlib.sha256(text.encode("utf-8")).digest()).decode()
 
-    data = json.dumps(snap, separators=(",", ":"))  # ASCII only, and no way out of its <script>
-    for char in "<>&":
-        data = data.replace(char, f"\\u{ord(char):04x}")
+    def block(name, value):
+        text = json.dumps(value, separators=(",", ":"))  # ASCII only, and no way out of its <script>
+        for char in "<>&":
+            text = text.replace(char, f"\\u{ord(char):04x}")
+        return f'<script type="application/json" id="{name}">{text}</script>\n'
+
+    if language not in LANGUAGES:
+        language = "auto"
+    first = LANGUAGES[0] if language == "auto" else language  # until the script reads what the browser prefers
+    noscript = "".join(f'<p lang="{x}">{text}</p>' for x, text in zip(LANGUAGES, DASHBOARD_TEXTS["page.noscript"]))
     csp = (f"default-src 'none'; style-src 'sha256-{sha(DASHBOARD_CSS)}'; script-src 'sha256-{sha(DASHBOARD_JS)}'; "
            "base-uri 'none'; form-action 'none'")
-    return (f'<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8">\n'
+    return (f'<!DOCTYPE html>\n<html lang="{first}" data-language="{language}"><head><meta charset="utf-8">\n'
             f'<meta http-equiv="Content-Security-Policy" content="{csp}">\n'
             f'{EXPORT_MARK if snap["export"] else ""}<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-            f'<meta name="referrer" content="no-referrer"><title>Dashboard · {PROG}</title>\n'
+            f'<meta name="referrer" content="no-referrer">'
+            f'<title>{DASHBOARD_TEXTS["page.title"][LANGUAGES.index(first)]} · {PROG}</title>\n'
             f"<style>{DASHBOARD_CSS}</style></head><body>\n"
-            '<noscript>This page needs JavaScript, which it runs only from this file.</noscript><div id="app"></div>\n'
-            f'<script type="application/json" id="data">{data}</script>\n<script>{DASHBOARD_JS}</script></body></html>\n')
+            f'<noscript>{noscript}</noscript><div id="app"></div>\n'
+            f'{block("data", page_data(snap))}{block("texts", {"languages": LANGUAGES, "texts": DASHBOARD_TEXTS})}'
+            f"<script>{DASHBOARD_JS}</script></body></html>\n")
 
 
 def cmd_dashboard(args):
@@ -4502,7 +4539,7 @@ def cmd_dashboard(args):
     else:
         path = DASHBOARD_HTML
     try:
-        write_private(path, dashboard_html(snap))
+        write_private(path, dashboard_html(snap, load_config().get("language")))
     except OSError as e:
         die(f"Could not write {path}: {e.strerror or e}")
     say(str(path), "white")
@@ -4513,6 +4550,350 @@ def cmd_dashboard(args):
         except (OSError, subprocess.TimeoutExpired):
             say("Could not open it; open the file above in a browser.", "yellow", err=True)
     return 0
+
+
+LANGUAGES = ("en", "pt-BR")
+
+# Every text a person reads on the dashboard: {key: (English, Brazilian Portuguese)}. The script shows one with
+# t("key", {"name": value}); the value replaces {name} and may be a link or a time, so a sentence stays whole. A text
+# with a count `n` has the forms of Intl.PluralRules, and "zero" where 0 needs words of its own. To add a text, add
+# a line here and use its key: tests/test_language.py compares both sides.
+DASHBOARD_TEXTS = {
+    # The page
+    "page.title": ("Dashboard", "Painel"),
+    "page.noscript": ("This page needs JavaScript, which it runs only from this file.",
+                      "Esta página precisa de JavaScript e só executa o que está neste arquivo."),
+    "page.language": ("Language", "Idioma"),
+    "page.views": ("Views", "Seções da página"),
+    "page.redacted": ("Redacted copy", "Cópia com dados ocultos"),
+    "page.old": ("This page is from {time}. It does not update by itself.",
+                 "Esta página é de {time}. Ela não se atualiza sozinha."),
+    "page.footer": ("claude-relay {version}. Read from files on this machine: opening or refreshing this page uses no tokens.",
+                    "claude-relay {version}. Os dados vêm de arquivos desta máquina: abrir ou atualizar esta página não gasta tokens."),
+    "language.en": ("English", "English"),
+    "language.pt-BR": ("Português (Brasil)", "Português (Brasil)"),
+    "view.overview": ("Overview", "Visão geral"),
+    "view.sessions": ("Sessions", "Sessões"),
+    "view.artifacts": ("Artifacts", "Artifacts"),
+    "view.usage": ("Usage", "Uso"),
+    "time.now_past": ("less than a minute ago", "há menos de um minuto"),
+    "time.now_future": ("in less than a minute", "em menos de um minuto"),
+    "time.unknown": ("at an unknown time", "em data desconhecida"),
+    "copy.button": ("Copy", "Copiar"),
+    "copy.label": ("Copy {text}", "Copiar {text}"),
+    "copy.done": ("Copied", "Copiado"),
+    "copy.failed": ("Could not copy. Select the text instead.", "Não foi possível copiar. Selecione o texto."),
+
+    # What could not be read
+    "warning.source": ("Could not read this source: {source}. What comes from it is missing here.",
+                       "Não foi possível ler esta fonte: {source}. O que vem dela não aparece aqui."),
+    "warning.a_source": ("Could not read one of the sources. What comes from it is missing here.",
+                         "Não foi possível ler uma das fontes. O que vem dela não aparece aqui."),
+    "warning.access": ("{why}. It was left as it is, and what was shared with each account is not shown.",
+                       "{why}. O arquivo ficou como estava, e o que foi compartilhado com cada conta não aparece."),
+    "warning.access_why": ("The artifact access file cannot be used",
+                           "Não é possível usar o arquivo com os acessos aos artifacts"),
+    "warning.history": ("The token history was not read: {why}.", "O histórico de tokens não foi lido: {why}."),
+    "warning.history_why": ("it cannot be used", "não é possível usá-lo"),
+    "warning.index": ("Could not save the dashboard's index, so the next run will be slow again.",
+                      "Não foi possível salvar o índice do painel, então a próxima execução também será lenta."),
+    "detail.version": ("{path} is from another version of claude-relay (format {version})",
+                       "{path} é de outra versão do claude-relay (formato {version})"),
+    "detail.unreadable": ("{path} could not be read ({error})", "{path} não pôde ser lido ({error})"),
+    "detail.format": ("{path} is not in the format claude-relay writes",
+                      "{path} não está no formato que o claude-relay grava"),
+    "detail.unusable": ("{path} cannot be used: {error}", "{path} não pode ser usado: {error}"),
+    "detail.sqlite": ("this Python has no sqlite3", "este Python não tem o sqlite3"),
+
+    # Names that claude-relay makes
+    "alias.Project": ("Project {n}", "Projeto {n}"),
+    "alias.Host": ("Host {n}", "Máquina {n}"),
+    "alias.Artifact": ("Artifact {n}", "Artifact {n}"),
+    "account.unlinked": ("unlinked {id}", "conta não vinculada {id}"),
+    "account.none": ("Unassigned", "Conta não identificada"),
+    "account.unknown": ("unknown account", "conta desconhecida"),
+    "artifact.untitled": ("untitled", "sem título"),
+    "session.short": ("Session {id}", "Sessão {id}"),
+    "session.unnamed": ("Session", "Sessão"),
+    "machine.local": ("this machine", "esta máquina"),
+    "machine.this": ("This machine", "Esta máquina"),
+
+    # Sessions: the state, how many are in it, and why
+    "state.blocked": ("Blocked", "Bloqueada"),
+    "state.resuming": ("Resuming", "Retomando"),
+    "state.running": ("Running", "Em andamento"),
+    "state.paused": ("Paused", "Pausada"),
+    "state.unknown": ("Unknown", "Estado desconhecido"),
+    "tally.blocked": ({"one": "{n} blocked", "other": "{n} blocked"}, {"one": "{n} bloqueada", "other": "{n} bloqueadas"}),
+    "tally.resuming": ({"one": "{n} resuming", "other": "{n} resuming"}, {"one": "{n} retomando", "other": "{n} retomando"}),
+    "tally.running": ({"one": "{n} running", "other": "{n} running"}, {"one": "{n} em andamento", "other": "{n} em andamento"}),
+    "tally.paused": ({"one": "{n} paused", "other": "{n} paused"}, {"one": "{n} pausada", "other": "{n} pausadas"}),
+    "tally.unknown": ({"one": "{n} unknown", "other": "{n} unknown"},
+                      {"one": "{n} em estado desconhecido", "other": "{n} em estado desconhecido"}),
+    "why.limit": ("Its last reply is a usage-limit error.", "A última resposta foi um erro de limite de uso."),
+    "why.listed": ("It stopped on a limit and was listed to resume. No reply yet.",
+                   "Parou em um limite e entrou na lista para retomar. Ainda não respondeu."),
+    "why.turn": ("A turn seems to be going on.", "Parece haver um turno em andamento."),
+    "why.ended": ("Its last turn ended.", "O último turno terminou."),
+    "why.silent": ("Its last turn did not end, and it has been silent for a while.",
+                   "O último turno não terminou, e a sessão está em silêncio há algum tempo."),
+    "why.no_transcript": ("Its transcript is not on this machine.", "A transcrição não está nesta máquina."),
+    "why.copy_behind": ("The copy on this machine is older than the session.",
+                        "A cópia nesta máquina é mais antiga que a sessão."),
+    "confidence.observed": ("{account}: the newest activity is on this account",
+                            "{account}: a atividade mais recente é nesta conta"),
+    "confidence.inferred": ("{account}: several accounts hold the same copy; this one was signed in at the time",
+                            "{account}: várias contas têm a mesma cópia, e era esta que estava conectada naquele momento"),
+    "confidence.unassigned": ("{account}: nothing here says which account ran it",
+                              "{account}: nada aqui diz qual conta a executou"),
+    "handoff.waiting": ("Not moved yet", "Ainda não movida"),
+    "handoff.scheduled": ("Listed to resume", "Na lista para retomar"),
+    "handoff.resumed": ("Replied after", "Respondeu depois"),
+    "handoff.stopped": ("stopped {when}", "parou {when}"),
+    "handoff.replied": ("replied {when}", "respondeu {when}"),
+
+    # Overview: what needs attention
+    "overview.attention": ("Needs attention", "Precisa de atenção"),
+    "overview.nothing": ("Nothing stopped, and nothing is waiting for you.", "Nada parou, e nada está esperando por você."),
+    "attention.watch": ("watch stopped", "watch parado"),
+    "attention.watch_text": ("claude-relay's watch has not reported lately, so Claude Desktop's account and the hosts may be "
+                             "out of date.",
+                             "O watch do claude-relay não dá notícias há algum tempo, então a conta do Claude Desktop e as "
+                             "máquinas podem estar desatualizadas."),
+    "attention.account_text": ("{account} is Claude Desktop's account, and it is blocked: {reason}.",
+                               "{account} é a conta do Claude Desktop e está bloqueada: {reason}."),
+    "attention.host_text": ("{host}: watch last reached it {when}. Its sessions may be out of date.",
+                            "{host}: último contato do watch {when}. As sessões dessa máquina podem estar desatualizadas."),
+    "attention.stopped": ("Stopped", "Parada"),
+    "attention.stopped_text": ("{session} hit a limit {when} and is in no resume list.",
+                               "{session} atingiu um limite {when} e não está em nenhuma lista para retomar."),
+    "attention.not_resumed": ("Not resumed", "Não retomou"),
+    "attention.not_resumed_text": (
+        "{session} was listed to resume {when} and has not replied. Running the claude-relay-resume task in Claude "
+        "Desktop, or replying in the session, uses tokens.",
+        "{session} entrou na lista para retomar {when} e ainda não respondeu. Executar a tarefa claude-relay-resume no "
+        "Claude Desktop, ou responder na sessão, gasta tokens."),
+
+    # Overview: the accounts
+    "overview.accounts": ("Accounts", "Contas"),
+    "overview.no_account": ("No account yet.", "Nenhuma conta ainda."),
+    "overview.usage": ("Usage is measured only by the status line of {command}. Claude Desktop does not report it, so "
+                       "“unknown” does not mean free.",
+                       "O uso só é medido pela linha de status do {command}. O Claude Desktop não informa o uso, então "
+                       "“desconhecido” não quer dizer livre."),
+    "status.blocked": ("Blocked", "Bloqueada"),
+    "status.available": ("Available", "Disponível"),
+    "status.unknown": ("Usage unknown", "Uso desconhecido"),
+    "account.marked": ("Marked blocked", "Marcada como bloqueada"),
+    "account.desktop": ("Claude Desktop is on this account.", "O Claude Desktop está nesta conta."),
+    "account.desktop_was": ("Claude Desktop was on this account when watch last reported.",
+                            "O Claude Desktop estava nesta conta na última notícia do watch."),
+    "account.shell": ("Plain claude in a new terminal uses it too.", "O claude em um terminal novo também usa esta conta."),
+    "account.next_run": ("claude-relay run would start here (its token was not checked).",
+                         "O claude-relay run começaria por esta conta (o token dela não foi conferido)."),
+    "account.no_link": ("Not linked to a claude-relay account.", "Sem vínculo com uma conta do claude-relay."),
+    "account.reason": ("Reason: {reason}.", "Motivo: {reason}."),
+    "account.at_limit": ("at its limit", "no limite"),
+    "account.free": ("Free {when}.", "Liberação {when}."),
+    "account.answered": ("But it answered a session {when}. claude-relay run and watch go by the mark until it ends or is "
+                         "cleared.",
+                         "Mas ela respondeu a uma sessão {when}. O claude-relay run e o watch seguem a marca até ela vencer "
+                         "ou ser removida."),
+    "account.sessions": ("Sessions: {list}.", "Sessões: {list}."),
+    "account.no_session": ("No recent session.", "Nenhuma sessão recente."),
+    "block.limit": ("hit its limit", "atingiu o limite"),
+    "block.usage": ("hit its usage limit", "atingiu o limite de uso"),
+    "block.weekly": ("hit its weekly limit", "atingiu o limite semanal"),
+    "block.five_hour": ("hit its 5-hour limit", "atingiu o limite de 5 horas"),
+    "block.token": ("token rejected", "token recusado"),
+    "block.billing": ("billing problem", "problema de cobrança"),
+    "block.window_5h": ("5h window at {used}%", "janela de 5 horas em {used}%"),
+    "block.window_7d": ("7d window at {used}%", "janela semanal em {used}%"),
+    "window.five_hour": ("5 hours", "5 horas"),
+    "window.seven_day": ("Week", "Semana"),
+    "usage_window.used": ("{used} used", "{used} de uso"),
+    "usage_window.label": ("{window} used", "Uso da janela: {window}"),
+    "usage_window.never": ("not measured", "sem medição"),
+    "usage_window.reset": ("reset {when}, not measured since", "renovada {when}, sem medição desde então"),
+    "usage_window.seen": ("seen {when}", "visto {when}"),
+    "usage_window.seen_shared": ("seen at least {when}", "visto {when} ou antes"),
+    "usage_window.resets": ("resets {when}", "renova {when}"),
+
+    # Overview: stops, machines and sources
+    "overview.stops": ("Sessions stopped by a limit", "Sessões paradas por um limite"),
+    "overview.stale": ({"one": "{n} older stop not shown.", "other": "{n} older stops not shown."},
+                       {"one": "{n} parada mais antiga não aparece aqui.", "other": "{n} paradas mais antigas não aparecem aqui."}),
+    "overview.machines": ("Machines", "Máquinas"),
+    "machine.here": ("Here", "Aqui"),
+    "machine.contact": ("In contact", "Em contato"),
+    "machine.no_contact": ("No contact", "Sem contato"),
+    "machine.never": ("Never reached", "Nunca contatada"),
+    "machine.not_configured": ("Not configured", "Não configurada"),
+    "machine.sessions": ({"one": "{n} recent session", "other": "{n} recent sessions"},
+                         {"zero": "nenhuma sessão recente", "one": "{n} sessão recente", "other": "{n} sessões recentes"}),
+    "machine.reported": ("watch reported {when}", "última notícia do watch {when}"),
+    "overview.sources": ("Where this comes from", "De onde vêm estes dados"),
+    "source.config": ("config", "configuração"),
+    "source.state": ("state", "estado"),
+    "source.resume list": ("resume list", "lista para retomar"),
+    "source.artifacts index": ("artifacts index", "índice de artifacts"),
+    "source.Claude Desktop cards": ("Claude Desktop cards", "cards do Claude Desktop"),
+    "source.transcripts": ("transcripts", "transcrições"),
+    "read.ok": ("read", "leitura feita"),
+    "read.missing": ("not there", "não existe"),
+    "read.unreadable": ("could not be read", "falha na leitura"),
+    "overview.changed": ("changed {when}", "mudou {when}"),
+
+    # Lists and their filters
+    "list.search": ("Search", "Buscar"),
+    "list.account": ("Account", "Conta"),
+    "list.machine": ("Machine", "Máquina"),
+    "list.state": ("State", "Estado"),
+    "list.pinned": ("Pinned only", "Só as fixadas"),
+    "list.all_accounts": ("All", "Todas"),
+    "list.all_machines": ("All", "Todas"),
+    "list.all_states": ("All", "Todos"),
+    "list.all_artifacts": ("All", "Todos"),
+    "list.more": ("Show {n} more", "Mostrar mais {n}"),
+    "list.no_match": ("Nothing matches these filters.", "Nada corresponde a estes filtros."),
+    "none.session": ("No session to show.", "Nenhuma sessão para mostrar."),
+    "none.artifact": ("No artifact to show.", "Nenhum artifact para mostrar."),
+    "count.session": ({"one": "{n} session", "other": "{n} sessions"},
+                      {"zero": "Nenhuma sessão", "one": "{n} sessão", "other": "{n} sessões"}),
+    "count.artifact": ({"one": "{n} artifact", "other": "{n} artifacts"},
+                       {"zero": "Nenhum artifact", "one": "{n} artifact", "other": "{n} artifacts"}),
+    "count_of.session": ({"one": "{n} session of {total}", "other": "{n} sessions of {total}"},
+                         {"zero": "Nenhuma sessão, de um total de {total}", "one": "{n} sessão, de um total de {total}",
+                          "other": "{n} sessões, de um total de {total}"}),
+    "count_of.artifact": ({"one": "{n} artifact of {total}", "other": "{n} artifacts of {total}"},
+                          {"zero": "Nenhum artifact, de um total de {total}", "one": "{n} artifact, de um total de {total}",
+                           "other": "{n} artifacts, de um total de {total}"}),
+
+    # One session
+    "session.active": ("active {when}", "última atividade {when}"),
+    "session.starred": ("starred in Claude Desktop", "com estrela no Claude Desktop"),
+    "session.likely": ("(likely)", "(provável)"),
+    "session.pin": ("Pin", "Fixar"),
+    "session.unpin": ("Unpin", "Desafixar"),
+    "session.pin_label": ("Pin {session}", "Fixar {session}"),
+    "session.details": ("Details", "Detalhes"),
+    "fact.state": ("State", "Estado"),
+    "fact.account": ("Account", "Conta"),
+    "fact.active": ("Last activity", "Última atividade"),
+    "fact.transcript": ("Transcript up to", "Transcrição até"),
+    "fact.model": ("Model", "Modelo"),
+    "fact.session": ("Session", "Sessão"),
+    "fact.started_by": ("Started by", "Iniciada por"),
+    "fact.artifacts": ("Artifacts", "Artifacts"),
+    "fact.limit": ("Limit", "Limite"),
+    "fact.limit_value": ("{state}; stopped {time}", "{state}; parou em {time}"),
+    "fact.unknown": ("unknown", "sem registro"),
+    "sessions.archived": ({"one": "{n} archived", "other": "{n} archived"}, {"one": "{n} arquivada", "other": "{n} arquivadas"}),
+    "sessions.older": ({"one": "{n} with no activity in 14 days", "other": "{n} with no activity in 14 days"},
+                       {"one": "{n} sem atividade nos últimos 14 dias", "other": "{n} sem atividade nos últimos 14 dias"}),
+    "sessions.over_cap": ({"one": "{n} over the limit of {cap}", "other": "{n} over the limit of {cap}"},
+                          {"one": "{n} além do limite de {cap}", "other": "{n} além do limite de {cap}"}),
+    "sessions.left_out": ("Not listed: {list}.", "Fora da lista: {list}."),
+
+    # Artifacts
+    "artifacts.intro": ("claude.ai keeps an artifact in the account that published it. The mark says someone recorded it as "
+                        "shared, not with whom.",
+                        "O claude.ai guarda cada artifact na conta que o publicou. A marca diz que alguém o registrou como "
+                        "compartilhado, mas não com quem."),
+    "artifacts.intro_access": ("claude.ai keeps an artifact in the account that published it, and does not say who has it. "
+                               "This is what was recorded here.",
+                               "O claude.ai guarda cada artifact na conta que o publicou e não diz quem tem acesso a ele. "
+                               "Isto é o que foi registrado aqui."),
+    "artifact.updated": ("updated {when}", "atualizado {when}"),
+    "artifact.shared": ("Marked shared", "Marcado como compartilhado"),
+    "artifact.not_shared": ("Not marked", "Sem marca"),
+    "artifact.older": ("older or archived session", "sessão antiga ou arquivada"),
+    "artifact.copy": ("Copy link", "Copiar link"),
+    "artifact.copy_label": ("Copy the link of {title}", "Copiar o link de {title}"),
+    "artifact.select": ("Select {title}", "Selecionar {title}"),
+    "list.owner": ("Published by", "Publicado por"),
+    "list.recent": ("Recent sessions only", "Só de sessões recentes"),
+    "list.not_shared": ("Not marked only", "Só os sem marca"),
+    "list.destination": ("Destination", "Destino"),
+    "list.show": ("Show", "Mostrar"),
+    "list.closed": ("Also older or archived sessions", "Também de sessões antigas ou arquivadas"),
+    "access.pending": ("To share", "A compartilhar"),
+    "access.recheck": ("Changed since confirmed", "Mudou após a confirmação"),
+    "access.legacy": ("Marked shared, not with whom", "Compartilhado, sem dizer com quem"),
+    "access.sent": ("Sent", "Enviado"),
+    "access.confirmed": ("Confirmed", "Confirmado"),
+    "artifacts.group": ("Published by {account}", "Publicados por {account}"),
+    "artifacts.left": ("{account}: {open} to share, {older} older", "{account}: {open} a compartilhar, {older} de sessões antigas"),
+    "artifacts.left_none": ("{account}: nothing to share", "{account}: nada a compartilhar"),
+    "artifacts.select_all": ("Select all ({n})", "Selecionar todos ({n})"),
+    "artifacts.select_none": ("Select none", "Limpar seleção"),
+    "artifacts.copy_email": ("Copy {account}'s email", "Copiar o e-mail de {account}"),
+    "artifacts.record": ("Record as", "Registrar como"),
+    "artifacts.record_help": ("Share on claude.ai, then select what you shared to get the command that records it.",
+                              "Compartilhe no claude.ai e depois selecione o que compartilhou para receber o comando que "
+                              "registra isso."),
+
+    # Usage
+    "usage.none": ("There is no token history yet. This command counts the tokens in the transcripts on this machine. It uses "
+                   "no tokens, and the first time can take minutes.",
+                   "Ainda não há histórico de tokens. Este comando conta os tokens das transcrições desta máquina. Ele não "
+                   "gasta tokens, e a primeira vez pode levar minutos."),
+    "usage.none_export": ("There was no token history when this copy was made.",
+                          "Não havia histórico de tokens quando esta cópia foi feita."),
+    "usage.period": ("Period", "Período"),
+    "usage.day": ("24 hours", "24 horas"),
+    "usage.days": ({"one": "{n} day", "other": "{n} days"}, {"one": "{n} dia", "other": "{n} dias"}),
+    "usage.compare": ("Compare by", "Comparar por"),
+    "usage.read": ("Transcripts read {when}.", "Transcrições lidas {when}."),
+    "usage.empty": ("No request in this period.", "Nenhuma requisição neste período."),
+    "usage.others": ("{n} others", "mais {n}"),
+    "usage.unknown": ("Unknown", "Sem registro"),
+    "usage.unknown_machine": ("Unknown machine", "Máquina desconhecida"),
+    "measure.output": ("Output tokens", "Tokens de saída"),
+    "measure.input": ("Input tokens", "Tokens de entrada"),
+    "measure.cache_read": ("Cache read tokens", "Tokens lidos do cache"),
+    "measure.cache_write": ("Cache write tokens", "Tokens gravados no cache"),
+    "measure.requests": ("Requests", "Requisições"),
+    "group.account": ("Account", "Conta"),
+    "group.project": ("Project", "Projeto"),
+    "group.model": ("Model", "Modelo"),
+    "group.host": ("Machine", "Máquina"),
+    "group.activity": ("Activity", "Atividade"),
+    "group.origin": ("Who asked", "Quem pediu"),
+    "origin.session": ("Sessions", "Sessões"),
+    "origin.subagent": ("Subagents", "Subagentes"),
+    "activity.test": ("Tests and checks", "Testes e verificações"),
+    "activity.edit": ("Editing", "Edição"),
+    "activity.agent": ("Starting agents", "Início de agentes"),
+    "activity.shell": ("Shell", "Shell"),
+    "activity.web": ("Web", "Web"),
+    "activity.mcp": ("Connected tools (MCP)", "Ferramentas conectadas (MCP)"),
+    "activity.read": ("Reading and searching", "Leitura e busca"),
+    "activity.other": ("Other tools", "Outras ferramentas"),
+    "activity.reply": ("Reply only", "Só resposta"),
+    "usage.limits": ("What this does not say", "O que estes números não dizem"),
+    "usage.unassigned": ({"one": "{n} request with no known account.", "other": "{n} requests with no known account."},
+                         {"zero": "Nenhuma requisição sem conta conhecida.", "one": "{n} requisição sem conta conhecida.",
+                          "other": "{n} requisições sem conta conhecida."}),
+    "usage.conflicts": ({"one": "{n} request left out, because its copies did not agree.",
+                         "other": "{n} requests left out, because the copies of each did not agree."},
+                        {"one": "{n} requisição ficou de fora, porque as cópias dela não batem.",
+                         "other": "{n} requisições ficaram de fora, porque as cópias de cada uma não batem."}),
+    "usage.without_id": ({"one": "{n} line skipped, with no request id.", "other": "{n} lines skipped, with no request id."},
+                         {"one": "{n} linha ignorada, sem o id da requisição.",
+                          "other": "{n} linhas ignoradas, sem o id da requisição."}),
+    "usage.partial": ({"one": "{n} session with subagents that Claude Desktop did not copy to this machine.",
+                       "other": "{n} sessions with subagents that Claude Desktop did not copy to this machine."},
+                      {"one": "{n} sessão com subagentes que o Claude Desktop não copiou para esta máquina.",
+                       "other": "{n} sessões com subagentes que o Claude Desktop não copiou para esta máquina."}),
+    "note.account": ("The account is inferred from when each one was signed in to Claude Desktop. A switch while `watch` was "
+                     "stopped is noticed late, and what ran in between counts for the previous account.",
+                     "A conta é deduzida de quando cada uma esteve conectada ao Claude Desktop. Uma troca feita com o `watch` "
+                     "parado é percebida mais tarde, e o que rodou nesse intervalo conta para a conta anterior."),
+    "note.terminal": ("Sessions started in a terminal on a host are not measured.",
+                      "Sessões iniciadas em um terminal de outra máquina não são medidas."),
+    "note.tokens": ("These are tokens, not a share of any subscription.", "São tokens, não uma parte do limite de uma assinatura."),
+}
 
 
 DASHBOARD_CSS = r""":root{--bg:#f7f7f5;--card:#fff;--fg:#1d1d1f;--muted:#65656a;--line:#e2e2de;--field:#8b8b86;--code:#f0f0ec;--fill:#257de0;
@@ -4530,6 +4911,7 @@ h2{font-size:17px;margin:32px 0 10px}
 h3{font-size:16px;margin:0;overflow-wrap:anywhere}
 p{margin:0}
 .muted{color:var(--muted)}.small{font-size:13px}
+.language{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted)}
 nav{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:20px}
 nav a{display:flex;align-items:center;gap:8px;min-height:44px;padding:0 14px;color:var(--muted);text-decoration:none;font-weight:600;border-bottom:2px solid transparent}
 nav a:hover{color:var(--fg)}
@@ -4593,6 +4975,7 @@ footer{color:var(--muted);font-size:13px;margin-top:32px;border-top:1px solid va
 
 DASHBOARD_JS = r""""use strict";
 const D = JSON.parse(document.getElementById("data").textContent);
+const {languages: LANGUAGES, texts: TEXTS} = JSON.parse(document.getElementById("texts").textContent);
 const app = document.getElementById("app");
 
 function h(tag, props, ...kids) {
@@ -4607,33 +4990,64 @@ function h(tag, props, ...kids) {
   el.append(...kids.flat(9).filter(k => k !== null && k !== undefined && k !== false));
   return el;
 }
-const plural = (n, one, many) => `${n} ${n === 1 ? one : many || one + "s"}`;
 
-/* Times: the data is in UTC, the page shows this browser's zone. */
-const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-const full = iso => iso ? new Date(iso).toLocaleString([], {dateStyle: "medium", timeStyle: "short"}) : "unknown";
-function span(ms) {
-  const m = Math.round(Math.abs(ms) / 60000);
-  if (m < 1) return "less than 1 min";
-  if (m < 60) return `${m} min`;
-  if (m < 48 * 60) return `${Math.round(m / 60)} h`;
-  return `${Math.round(m / 1440)} days`;
-}
-function relative(iso) {
-  const ms = new Date(iso) - Date.now();
-  return ms > 0 ? `in ${span(ms)}` : `${span(ms)} ago`;
-}
-const when = iso => iso ? h("time", {dateTime: iso, title: full(iso)}, relative(iso)) : "unknown";
-
-/* What this browser remembers: pins and filters. The page works without it. */
+/* What this browser remembers: pins, filters and the language. The page works without it. */
 const KEY = "claude-relay-dashboard" + (D.export ? "-export" : "");
 let saved = {};
 try { saved = JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) { saved = {}; }
 const pins = new Set(Array.isArray(saved.pins) ? saved.pins : []);
 const filters = Object.assign({}, saved.filters);
+/* The language chosen here counts while `claude-relay config language` stays as it was: a later change there wins. */
+const SETTING = document.documentElement.dataset.language;
+const kept = saved.language || {};
+let chosen = kept.setting === SETTING && LANGUAGES.includes(kept.chosen) ? kept.chosen : null;
 function remember() {
-  try { localStorage.setItem(KEY, JSON.stringify({pins: [...pins], filters})); } catch (e) { /* private window */ }
+  const language = chosen ? {chosen, setting: SETTING} : undefined;
+  try { localStorage.setItem(KEY, JSON.stringify({pins: [...pins], filters, language})); } catch (e) { /* private window */ }
 }
+
+/* The language, and how it writes numbers and times. */
+let lang, format;
+function speak(language) {
+  lang = language;
+  format = {
+    number: new Intl.NumberFormat(lang), compact: new Intl.NumberFormat(lang, {notation: "compact", maximumFractionDigits: 1}),
+    percent: new Intl.NumberFormat(lang, {style: "percent"}), plural: new Intl.PluralRules(lang),
+    list: new Intl.ListFormat(lang, {type: "unit"}), time: new Intl.DateTimeFormat(lang, {dateStyle: "medium", timeStyle: "short"}),
+    relative: new Intl.RelativeTimeFormat(lang, {numeric: "always"}),
+  };
+}
+const tongue = code => code.split("-")[0].toLowerCase();
+const browsers = () => navigator.languages.map(l => LANGUAGES.find(x => tongue(x) === tongue(l))).find(Boolean);
+speak(chosen || (LANGUAGES.includes(SETTING) ? SETTING : browsers() || LANGUAGES[0]));
+
+/* The only way to a text: t("key", {name: value}) finds it in DASHBOARD_TEXTS and puts the values in. A number is written
+   as the language does, and `n` also picks the plural. A value made with h() makes the result a list, for h() too. Write
+   the key whole, or ending in one value, as in t(`view.${id}`): the tests read the keys from this script. */
+function t(key, values = {}) {
+  let text = TEXTS[key] ? TEXTS[key][LANGUAGES.indexOf(lang)] : key;
+  if (typeof text === "object") text = (values.n === 0 && text.zero) || text[format.plural.select(values.n)] || text.other;
+  const parts = text.split(/\{(\w+)\}/).map((part, i) => {
+    const v = i % 2 ? values[part] : part;
+    return typeof v === "number" ? format.number.format(v) : v;
+  });
+  return parts.every(p => typeof p === "string") ? parts.join("") : parts;
+}
+/* A sentence written in Python comes as its key and values, or as it is when it is not in the table. */
+const said = x => x && x.key ? t(x.key, x.values) : x;
+
+/* Times: the data is in UTC, the page shows this browser's zone. */
+const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const full = iso => iso ? format.time.format(new Date(iso)) : t("fact.unknown");
+function relative(iso) {
+  const ms = new Date(iso) - Date.now(), sign = ms > 0 ? 1 : -1;
+  const m = Math.round(Math.abs(ms) / 60000);
+  if (m < 1) return ms > 0 ? t("time.now_future") : t("time.now_past");
+  if (m < 60) return format.relative.format(sign * m, "minute");
+  if (m < 48 * 60) return format.relative.format(sign * Math.round(m / 60), "hour");
+  return format.relative.format(sign * Math.round(m / 1440), "day");
+}
+const when = iso => iso ? h("time", {dateTime: iso, title: full(iso)}, relative(iso)) : t("time.unknown");
 
 const toast = h("div", {className: "toast", role: "status", hidden: true});
 let toastTimer;
@@ -4644,100 +5058,95 @@ function say(text) {
   toastTimer = setTimeout(() => { toast.hidden = true; }, 2500);
 }
 function copy(text) {
-  const failed = () => say("Could not copy. Select the text instead.");
+  const failed = () => say(t("copy.failed"));
   if (!navigator.clipboard) return failed();
-  navigator.clipboard.writeText(text).then(() => say("Copied"), failed);
+  navigator.clipboard.writeText(text).then(() => say(t("copy.done")), failed);
 }
 const command = text => D.export ? null :
-  h("div", {className: "cmd"}, h("code", {}, text), h("button", {onclick: () => copy(text), "aria-label": `Copy ${text}`}, "Copy"));
+  h("div", {className: "cmd"}, h("code", {}, text), h("button", {onclick: () => copy(text), "aria-label": t("copy.label", {text})}, t("copy.button")));
 const pill = (kind, icon, text) =>
   h("span", {className: `pill ${kind}`}, h("span", {"aria-hidden": "true"}, icon), text);
 
-const STATES = {
-  blocked: ["bad", "✕", "Blocked"], resuming: ["info", "↻", "Resuming"], running: ["ok", "▶", "Running"],
-  paused: ["", "‖", "Paused"], unknown: ["", "?", "Unknown"],
-};
-const REASONS = {
-  limit: "Its last reply is a usage-limit error.",
-  listed: "It stopped on a limit and was listed to resume. No reply yet.",
-  turn: "A turn seems to be going on.",
-  ended: "Its last turn ended.",
-  silent: "Its last turn did not end, and it has been silent for a while.",
-  no_transcript: "Its transcript is not on this machine.",
-  copy_behind: "The copy on this machine is older than the session.",
-};
-const CONFIDENCE = {
-  observed: "the newest activity is on this account",
-  inferred: "several accounts hold the same copy; this one was signed in at the time",
-  unassigned: "nothing here says which account ran it",
-};
-const HANDOFF = {
-  waiting: ["warn", "…", "Not moved yet"], scheduled: ["info", "↻", "Listed to resume"], resumed: ["ok", "✓", "Replied after"],
-};
+/* How each state looks; its text is t(`state.${state}`), and so on. */
+const STATES = {blocked: ["bad", "✕"], resuming: ["info", "↻"], running: ["ok", "▶"], paused: ["", "‖"], unknown: ["", "?"]};
+const HANDOFF = {waiting: ["warn", "…"], scheduled: ["info", "↻"], resumed: ["ok", "✓"]};
+const STATUS = {blocked: ["bad", "✕"], available: ["ok", "✓"], unknown: ["", "?"]};
+
+/* Names. The data, the filters and the commands keep the stored name; these are how the page shows one. The aliases are
+   the export's, where every project, host and artifact has one. */
+function alias(name) {
+  const m = D.export && /^(Project|Host|Artifact) (\d+)$/.exec(name);
+  return m ? t(`alias.${m[1]}`, {n: m[2]}) : name;
+}
+function accountName(name) {
+  const m = /^unlinked (.+)$/.exec(name);  // the name of a claude-relay account has no space
+  return m ? t("account.unlinked", {id: m[1]}) : name;
+}
+const accountOf = s => s.account ? accountName(s.account) : t("account.none");
+const hostName = n => n === "local" ? t("machine.local") : alias(n);
+const titleOf = a => a.title === "untitled" ? t("artifact.untitled") : alias(a.title);
 const byId = new Map(D.sessions.map(s => [s.id, s]));
-const nameOf = s => s.title || s.project || (s.short ? `Session ${s.short}` : "Session");
-const hostName = n => n === "local" ? "this machine" : n;
+const nameOf = s => s.title || (s.project ? alias(s.project) : s.short ? t("session.short", {id: s.short}) : t("session.unnamed"));
 
 /* Overview */
+const sessionLink = s => h("a", {className: "title", href: "#sessions", onclick: () => focusSession(s)}, nameOf(s));
+const freeAt = a => a.until ? [" ", t("account.free", {when: when(a.until)})] : null;
+const reasonOf = a => said(a.reason) || t("account.at_limit");
 function attention(a) {
   const s = byId.get(a.session);
-  const link = s && h("a", {className: "title", href: "#sessions", onclick: () => { focusSession(s); }}, nameOf(s));
   const acc = D.accounts.find(x => x.name === a.account);
   const at = (D.handoffs.find(x => x.session === a.session) || {});
   const text = {
-    watch_stale: () => [pill("bad", "!", "watch stopped"), h("span", {className: "grow"},
-      "claude-relay's watch has not reported lately, so Claude Desktop's account and the hosts may be out of date."),
+    watch_stale: () => [pill("bad", "!", t("attention.watch")), h("span", {className: "grow"}, t("attention.watch_text")),
       command("claude-relay service status")],
-    account_blocked: () => [pill("bad", "✕", "Blocked"), h("span", {className: "grow"}, h("b", {}, a.account),
-      ` is Claude Desktop's account, and it is blocked: ${acc.reason || "at its limit"}.`, acc.until ? [" Free ", when(acc.until), "."] : null),
+    account_blocked: () => [pill("bad", "✕", t("status.blocked")), h("span", {className: "grow"},
+      t("attention.account_text", {account: h("b", {}, accountName(a.account)), reason: reasonOf(acc)}), freeAt(acc)),
       command("claude-relay desktop --list")],
-    host_unreachable: () => [pill("warn", "!", "No contact"), h("span", {className: "grow"}, h("b", {}, a.host),
-      ": watch last reached it ", when((D.hosts.find(x => x.name === a.host) || {}).last_contact_at),
-      ". Its sessions may be out of date.")],
-    stopped: () => [pill("warn", "…", "Stopped"), h("span", {className: "grow"}, link,
-      " hit a limit ", when(at.stopped_at), " and is in no resume list.")],
-    not_resumed: () => [pill("warn", "↻", "Not resumed"), h("span", {className: "grow"}, link,
-      " was listed to resume ", when(at.listed_at),
-      " and has not replied. Running the claude-relay-resume task in Claude Desktop, or replying in the session, uses tokens.")],
+    host_unreachable: () => [pill("warn", "!", t("machine.no_contact")), h("span", {className: "grow"}, t("attention.host_text",
+      {host: h("b", {}, hostName(a.host)), when: when((D.hosts.find(x => x.name === a.host) || {}).last_contact_at)}))],
+    stopped: () => [pill("warn", "…", t("attention.stopped")), h("span", {className: "grow"},
+      t("attention.stopped_text", {session: sessionLink(s), when: when(at.stopped_at)}))],
+    not_resumed: () => [pill("warn", "↻", t("attention.not_resumed")), h("span", {className: "grow"},
+      t("attention.not_resumed_text", {session: sessionLink(s), when: when(at.listed_at)}))],
   }[a.kind];
   return text ? h("li", {}, h("div", {className: "row"}, text())) : null;
 }
 
 function usageWindow(key, w) {
-  const label = {five_hour: "5 hours", seven_day: "Week"}[key];
+  const label = t(`window.${key}`);
   if (w.state !== "measured") {
-    const why = w.state === "reset" ? ["reset ", when(w.resets_at), ", not measured since"] : ["not measured"];
+    const why = w.state === "reset" ? t("usage_window.reset", {when: when(w.resets_at)}) : t("usage_window.never");
     return h("div", {className: "window"}, h("div", {className: "row"}, h("span", {}, label), h("span", {className: "muted"}, why)));
   }
   const used = Math.round(w.used);
+  const seen = {when: when(w.observed_at)};
   return h("div", {className: "window"},
-    h("div", {className: "row"}, h("span", {}, label), h("b", {}, `${used}% used`)),
-    h("div", {className: "track", role: "meter", "aria-label": `${label} used`, "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": used},
+    h("div", {className: "row"}, h("span", {}, label), h("b", {}, t("usage_window.used", {used: format.percent.format(used / 100)}))),
+    h("div", {className: "track", role: "meter", "aria-label": t("usage_window.label", {window: label}), "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": used},
       h("div", {className: "bar", width: `${Math.min(100, used)}%`})),
-    h("p", {className: "small muted"}, "seen ", w.precision === "shared" ? "at least " : "", when(w.observed_at),
-      w.resets_at ? [", resets ", when(w.resets_at)] : null));
+    h("p", {className: "small muted"}, w.precision === "shared" ? t("usage_window.seen_shared", seen) : t("usage_window.seen", seen),
+      w.resets_at ? [", ", t("usage_window.resets", {when: when(w.resets_at)})] : null));
 }
 
 function accountCard(a) {
-  const status = {blocked: ["bad", "✕", "Blocked"], available: ["ok", "✓", "Available"], unknown: ["", "?", "Usage unknown"]}[a.status];
   const marked = a.status === "blocked" && a.answered_at;
   const roles = [];
-  if (a.is_desktop) roles.push("Claude Desktop is on this account.");
-  if (a.is_desktop === null) roles.push("Claude Desktop was on this account when watch last reported.");
-  if (a.is_shell) roles.push("Plain claude in a new terminal uses it too.");
-  if (a.is_next_run) roles.push("claude-relay run would start here (its token was not checked).");
-  if (!a.configured) roles.push("Not linked to a claude-relay account.");
-  const counts = Object.entries(a.sessions).map(([k, n]) => `${n} ${STATES[k][2].toLowerCase()}`).join(", ");
+  if (a.is_desktop) roles.push(t("account.desktop"));
+  if (a.is_desktop === null) roles.push(t("account.desktop_was"));
+  if (a.is_shell) roles.push(t("account.shell"));
+  if (a.is_next_run) roles.push(t("account.next_run"));
+  if (!a.configured) roles.push(t("account.no_link"));
+  const counts = format.list.format(Object.entries(a.sessions).map(([state, n]) => t(`tally.${state}`, {n})));
   return h("li", {className: "card"},
-    h("div", {className: "row"}, h("h3", {}, a.name), pill(...marked ? ["warn", "!", "Marked blocked"] : status)),
+    h("div", {className: "row"}, h("h3", {}, accountName(a.name)),
+      marked ? pill("warn", "!", t("account.marked")) : pill(...STATUS[a.status], t(`status.${a.status}`))),
     a.email ? h("p", {className: "small muted"}, a.email) : null,
     roles.map(r => h("p", {className: "roles"}, r)),
-    a.status === "blocked" ? h("p", {className: "roles"}, `Reason: ${a.reason || "at its limit"}.`, a.until ? [" Free ", when(a.until), "."] : null) : null,
-    marked ? h("p", {className: "roles"}, "But it answered a session ", when(a.answered_at),
-      ". claude-relay run and watch go by the mark until it ends or is cleared.") : null,
+    a.status === "blocked" ? h("p", {className: "roles"}, t("account.reason", {reason: reasonOf(a)}), freeAt(a)) : null,
+    marked ? h("p", {className: "roles"}, t("account.answered", {when: when(a.answered_at)})) : null,
     marked ? command(`claude-relay reset ${quote(a.name)}`) : null,
     a.configured ? Object.entries(a.windows).map(([k, w]) => usageWindow(k, w)) : null,
-    h("p", {className: "small muted window"}, counts ? `Sessions: ${counts}.` : "No recent session."));
+    h("p", {className: "small muted window"}, counts ? t("account.sessions", {list: counts}) : t("account.no_session")));
 }
 
 function overview() {
@@ -4745,34 +5154,36 @@ function overview() {
   const moves = D.handoffs.filter(x => !x.stale && byId.has(x.session));
   const stale = D.handoffs.filter(x => x.stale).length;
   return [
-    h("h2", {}, "Needs attention"),
-    h("ul", {className: "list"}, items.length ? items : h("li", {className: "empty"}, "Nothing stopped, and nothing is waiting for you.")),
-    h("h2", {}, "Accounts"),
+    h("h2", {}, t("overview.attention")),
+    h("ul", {className: "list"}, items.length ? items : h("li", {className: "empty"}, t("overview.nothing"))),
+    h("h2", {}, t("overview.accounts")),
     D.accounts.length ? h("ul", {className: "accounts"}, D.accounts.map(accountCard)) :
-      h("div", {className: "card"}, h("p", {}, "No account yet."), command("claude-relay accounts add <name>")),
-    h("p", {className: "small muted more"}, "Usage is measured only by the status line of ", h("code", {}, "claude-relay run"),
-      ". Claude Desktop does not report it, so “unknown” does not mean free."),
-    moves.length || stale ? [h("h2", {}, "Sessions stopped by a limit"), h("ul", {className: "list"}, moves.map(m => {
-      const s = byId.get(m.session);
-      return h("li", {}, h("div", {className: "row"}, pill(...HANDOFF[m.state]),
-        h("span", {className: "grow"}, h("a", {className: "title", href: "#sessions", onclick: () => focusSession(s)}, nameOf(s)),
-          h("div", {className: "small muted"}, m.from || "unknown account", m.to ? ` → ${m.to}` : "", " · stopped ", when(m.stopped_at),
-            m.reply_at ? [" · replied ", when(m.reply_at)] : null))));
-    }), stale ? h("li", {className: "small muted"}, `${plural(stale, "older stop")} not shown.`) : null)] : null,
-    h("h2", {}, "Machines"),
+      h("div", {className: "card"}, h("p", {}, t("overview.no_account")), command("claude-relay accounts add <name>")),
+    h("p", {className: "small muted more"}, t("overview.usage", {command: h("code", {}, "claude-relay run")})),
+    moves.length || stale ? [h("h2", {}, t("overview.stops")), h("ul", {className: "list"}, moves.map(m =>
+      h("li", {}, h("div", {className: "row"}, pill(...HANDOFF[m.state], t(`handoff.${m.state}`)),
+        h("span", {className: "grow"}, sessionLink(byId.get(m.session)),
+          h("div", {className: "small muted"}, m.from ? accountName(m.from) : t("account.unknown"), m.to ? ` → ${accountName(m.to)}` : "",
+            " · ", t("handoff.stopped", {when: when(m.stopped_at)}),
+            m.reply_at ? [" · ", t("handoff.replied", {when: when(m.reply_at)})] : null))))),
+      stale ? h("li", {className: "small muted"}, t("overview.stale", {n: stale})) : null)] : null,
+    h("h2", {}, t("overview.machines")),
     h("ul", {className: "list"}, D.hosts.map(x => h("li", {}, h("div", {className: "row"},
-      x.name === "local" ? pill("ok", "✓", "Here") : x.reachable ? pill("ok", "✓", "In contact") :
-        x.reachable === false ? pill("warn", "!", "No contact") : pill("", "?", x.configured ? "Never reached" : "Not configured"),
-      h("span", {className: "grow"}, h("b", {}, x.name === "local" ? "This machine" : x.name),
-        h("div", {className: "small muted"}, plural(x.sessions, "recent session"), x.last_contact_at ? [" · watch reported ", when(x.last_contact_at)] : null)))))),
-    h("details", {className: "more"}, h("summary", {}, "Where this comes from"),
-      h("dl", {}, D.sources.map(s => [h("dt", {}, s.name), h("dd", {}, {ok: "read", missing: "not there", unreadable: "could not be read"}[s.status],
-        s.observed_at ? [", changed ", when(s.observed_at)] : null, s.path ? ` · ${s.path}` : null)]))),
+      x.name === "local" ? pill("ok", "✓", t("machine.here")) : x.reachable ? pill("ok", "✓", t("machine.contact")) :
+        x.reachable === false ? pill("warn", "!", t("machine.no_contact")) :
+          pill("", "?", x.configured ? t("machine.never") : t("machine.not_configured")),
+      h("span", {className: "grow"}, h("b", {}, x.name === "local" ? t("machine.this") : hostName(x.name)),
+        h("div", {className: "small muted"}, t("machine.sessions", {n: x.sessions}),
+          x.last_contact_at ? [" · ", t("machine.reported", {when: when(x.last_contact_at)})] : null)))))),
+    h("details", {className: "more", "data-id": "sources"}, h("summary", {}, t("overview.sources")),
+      h("dl", {}, D.sources.map(s => [h("dt", {}, t(`source.${s.name}`)), h("dd", {}, t(`read.${s.status}`),
+        s.observed_at ? [", ", t("overview.changed", {when: when(s.observed_at)})] : null, s.path ? ` · ${s.path}` : null)]))),
   ];
 }
 
 /* Lists with filters: the controls stay, only the rows are drawn again. */
 const PAGE = 50;
+let limits = {};  // by list: how many of its rows show, until another view opens
 /* Drawing again removes the control in use, and the keyboard would lose its place. Each control says what it is in
    data-key, so the new one gets the focus, or the one now in its place when it left the rows shown. Only for the
    keyboard does the page scroll to it. */
@@ -4787,35 +5198,37 @@ function refocus(was, ...areas) {
   const again = controls.find(c => c.dataset.key === was.key) || controls[Math.min(was.at, controls.length - 1)];
   if (again) again.focus({preventScroll: !was.keyboard});
 }
-function filtered({id, rows, draw, controls, match, noun, order, group, bar}) {
+/* `noun`: what a row is, for its texts: "session" or "artifact". `all`: what a filter's empty option says. */
+function filtered({id, rows, row, controls, match, noun, order, group, bar}) {
   const f = filters[id] = filters[id] || {};
   const list = h("ul", {className: "list"});
   const count = h("p", {className: "small muted", role: "status"});
   const tools = h("div", {});
   const more = h("button", {className: "more", onclick: () => {
-    const row = limit;
-    limit += PAGE;
+    const first = limits[id];
+    limits[id] += PAGE;
     render();
-    const next = more.hidden && [...list.children].filter(li => li.className !== "group")[row];
+    const next = more.hidden && [...list.children].filter(li => li.className !== "group")[first];
     if (!next) return;
     next.tabIndex = -1;  // an exported row may have no control
     (next.querySelector("a,button,input") || next).focus();
-  }}, `Show ${PAGE} more`);
-  let limit = PAGE;
+  }}, t("list.more", {n: PAGE}));
+  limits[id] = limits[id] || PAGE;
   function render() {
     const was = inUse(tools, list);
     const found = order(rows.filter(r => match(r, f)));
     if (bar) tools.replaceChildren(...[bar(found, render)].flat(9).filter(Boolean));  // first: it may clear what the rows show
     let last;
-    list.replaceChildren(...(found.length ? found.slice(0, limit).flatMap(r => {
+    list.replaceChildren(...(found.length ? found.slice(0, limits[id]).flatMap(r => {
       const head = group && group(r) !== last ? [h("li", {className: "group"}, last = group(r))] : [];
-      return [...head, draw(r, render)];
-    }) : [h("li", {className: "empty"}, rows.length ? "Nothing matches these filters." : `No ${noun} to show.`)]));
-    count.textContent = `${plural(found.length, noun)}${found.length < rows.length ? ` of ${rows.length}` : ""}`;
-    more.hidden = found.length <= limit;
+      return [...head, row(r, render)];
+    }) : [h("li", {className: "empty"}, rows.length ? t("list.no_match") : t(`none.${noun}`))]));
+    const counts = {n: found.length, total: rows.length};
+    count.textContent = found.length < rows.length ? t(`count_of.${noun}`, counts) : t(`count.${noun}`, counts);
+    more.hidden = found.length <= limits[id];
     refocus(was, tools, list);
   }
-  const changed = () => { limit = PAGE; remember(); render(); };
+  const changed = () => { limits[id] = PAGE; remember(); render(); };
   const inputs = controls.map(c => {
     if (c.type === "search") return h("label", {className: "search"}, c.label,
       h("input", {type: "search", value: f[c.key] || "", oninput: e => { f[c.key] = e.target.value; changed(); }}));
@@ -4823,13 +5236,13 @@ function filtered({id, rows, draw, controls, match, noun, order, group, bar}) {
       h("input", {type: "checkbox", checked: !!f[c.key], onchange: e => { f[c.key] = e.target.checked; changed(); }}), c.label);
     if (f[c.key] && !c.options.some(o => o[0] === f[c.key])) delete f[c.key];
     return h("label", {}, c.label, h("select", {onchange: e => { f[c.key] = e.target.value; changed(); }},
-      [...(c.required ? [] : [["", "All"]]), ...c.options].map(([v, t]) => h("option", {value: v, selected: v === (f[c.key] || "")}, t))));
+      [...(c.all ? [["", c.all]] : []), ...c.options].map(([v, name]) => h("option", {value: v, selected: v === (f[c.key] || "")}, name))));
   });
   render();
   return [h("div", {className: "tools"}, inputs), tools, count, list, more];
 }
-const options = (rows, key, name = x => x) => [...new Set(rows.map(r => r[key] || "?"))].sort()
-  .map(v => [v, v === "?" ? "Unassigned" : name(v)]);
+const options = (rows, key, name) => [...new Set(rows.map(r => r[key] || "?"))].sort()
+  .map(v => [v, v === "?" ? t("account.none") : name(v)]);
 const is = (value, wanted) => !wanted || (value || "?") === wanted;
 const has = (query, ...texts) => !query || query.toLowerCase().split(/\s+/).every(w => texts.join(" ").toLowerCase().includes(w));
 
@@ -4844,59 +5257,61 @@ function sessionRow(s, render) {
   const pinned = pins.has(s.id);
   const move = D.handoffs.find(x => x.session === s.id);
   const facts = [
-    ["State", REASONS[s.state_reason]], ["Account", `${s.account || "Unassigned"}: ${CONFIDENCE[s.account_confidence]}`],
-    ["Last activity", full(s.last_activity_at)], ["Transcript up to", full(s.evidence_at)],
-    ["Model", [s.model, s.effort].filter(Boolean).join(", ") || "unknown"], ["Session", s.short || "unknown"],
-    ["Started by", s.origin === "terminal" ? "claude-relay run" : "Claude Desktop"],
-    s.artifacts ? ["Artifacts", String(s.artifacts)] : null,
-    move ? ["Limit", `${HANDOFF[move.state][2]}; stopped ${full(move.stopped_at)}`] : null,
+    [t("fact.state"), t(`why.${s.state_reason}`)], [t("fact.account"), t(`confidence.${s.account_confidence}`, {account: accountOf(s)})],
+    [t("fact.active"), full(s.last_activity_at)], [t("fact.transcript"), full(s.evidence_at)],
+    [t("fact.model"), [s.model, s.effort].filter(Boolean).join(", ") || t("fact.unknown")], [t("fact.session"), s.short || t("fact.unknown")],
+    [t("fact.started_by"), s.origin === "terminal" ? "claude-relay run" : "Claude Desktop"],
+    s.artifacts ? [t("fact.artifacts"), format.number.format(s.artifacts)] : null,
+    move ? [t("fact.limit"), t("fact.limit_value", {state: t(`handoff.${move.state}`), time: full(move.stopped_at)})] : null,
   ].filter(Boolean);
   return h("li", {}, h("div", {className: "row"},
-    h("button", {className: "star", "data-key": `pin ${s.id}`, "aria-pressed": String(pinned), "aria-label": `Pin ${nameOf(s)}`, title: pinned ? "Unpin" : "Pin",
+    h("button", {className: "star", "data-key": `pin ${s.id}`, "aria-pressed": String(pinned), "aria-label": t("session.pin_label", {session: nameOf(s)}),
+      title: pinned ? t("session.unpin") : t("session.pin"),
       onclick: () => { if (pinned) pins.delete(s.id); else pins.add(s.id); remember(); render(); }}, pinned ? "★" : "☆"),
     h("div", {className: "grow"}, h("div", {className: "title"}, nameOf(s)),
-      h("div", {className: "small muted"}, [s.title ? s.project : null, hostName(s.host), s.starred ? "starred in Claude Desktop" : null]
-        .filter(Boolean).join(" · "), " · active ", when(s.last_activity_at))),
-    h("span", {}, s.account || "Unassigned", s.account_confidence === "inferred" ? h("span", {className: "small muted"}, " (likely)") : null),
-    pill(...STATES[s.state])),
-    h("details", {open: opened === s.id}, h("summary", {}, "Details"), h("dl", {}, facts.map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]))));
+      h("div", {className: "small muted"}, [s.title && s.project ? alias(s.project) : null, hostName(s.host), s.starred ? t("session.starred") : null]
+        .filter(Boolean).join(" · "), " · ", t("session.active", {when: when(s.last_activity_at)}))),
+    h("span", {}, accountOf(s), s.account_confidence === "inferred" ? h("span", {className: "small muted"}, " ", t("session.likely")) : null),
+    pill(...STATES[s.state], t(`state.${s.state}`))),
+    h("details", {open: opened === s.id, "data-id": s.id}, h("summary", {}, t("session.details")), h("dl", {}, facts.map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]))));
 }
 
 function sessions() {
   const o = D.sessions_omitted;
-  const left = [o.archived ? `${o.archived} archived` : null, o.older ? `${o.older} with no activity in 14 days` : null,
-    o.over_cap ? `${o.over_cap} over the limit of ${D.sessions.length}` : null].filter(Boolean).join(", ");
+  const left = format.list.format([o.archived ? t("sessions.archived", {n: o.archived}) : null, o.older ? t("sessions.older", {n: o.older}) : null,
+    o.over_cap ? t("sessions.over_cap", {n: o.over_cap, cap: D.sessions.length}) : null].filter(Boolean));
   return [filtered({
-    id: "sessions", rows: D.sessions, noun: "session", draw: sessionRow,
-    controls: [{type: "search", key: "q", label: "Search"},
-      {key: "account", label: "Account", options: options(D.sessions, "account")},
-      {key: "host", label: "Machine", options: options(D.sessions, "host", hostName)},
-      {key: "state", label: "State", options: Object.keys(STATES).filter(k => D.sessions.some(s => s.state === k)).map(k => [k, STATES[k][2]])},
-      {type: "check", key: "pinned", label: "Pinned only"}],
+    id: "sessions", rows: D.sessions, noun: "session", row: sessionRow,
+    controls: [{type: "search", key: "q", label: t("list.search")},
+      {key: "account", label: t("list.account"), all: t("list.all_accounts"), options: options(D.sessions, "account", accountName)},
+      {key: "host", label: t("list.machine"), all: t("list.all_machines"), options: options(D.sessions, "host", hostName)},
+      {key: "state", label: t("list.state"), all: t("list.all_states"),
+        options: Object.keys(STATES).filter(k => D.sessions.some(s => s.state === k)).map(k => [k, t(`state.${k}`)])},
+      {type: "check", key: "pinned", label: t("list.pinned")}],
     match: (s, f) => is(s.account, f.account) && is(s.host, f.host) && is(s.state, f.state) && (!f.pinned || pins.has(s.id)) &&
-      has(f.q, nameOf(s), s.project || "", hostName(s.host), s.account || "", s.short || "", s.model || ""),
+      has(f.q, nameOf(s), s.project ? alias(s.project) : "", hostName(s.host), s.account ? accountName(s.account) : "", s.short || "", s.model || ""),
     order: rows => rows.sort((a, b) => pins.has(b.id) - pins.has(a.id) || (b.last_activity_at || "").localeCompare(a.last_activity_at || "")),
-  }), left ? h("p", {className: "small muted more"}, `Not listed: ${left}.`) : null];
+  }), left ? h("p", {className: "small muted more"}, t("sessions.left_out", {list: left})) : null];
 }
 
 /* Artifacts */
+const isLink = a => a.url && a.url.startsWith("https://");
+const artifactTitle = a => isLink(a) ? h("a", {className: "title", href: a.url, target: "_blank", rel: "noopener noreferrer"}, titleOf(a)) :
+  h("span", {className: "title"}, titleOf(a));
+const copyLink = a => isLink(a) ? h("button", {onclick: () => copy(a.url), "aria-label": t("artifact.copy_label", {title: titleOf(a)})}, t("artifact.copy")) : null;
+const sessionsOf = a => a.sessions.map(id => byId.get(id)).filter(Boolean).map(nameOf);
 function artifactRow(a) {
-  const from = a.sessions.map(id => byId.get(id)).filter(Boolean).map(nameOf).join(", ");
-  const safe = a.url && a.url.startsWith("https://");
+  const from = sessionsOf(a).join(", ");
   return h("li", {}, h("div", {className: "row"},
-    h("div", {className: "grow"},
-      safe ? h("a", {className: "title", href: a.url, target: "_blank", rel: "noopener noreferrer"}, a.title) : h("span", {className: "title"}, a.title),
-      h("div", {className: "small muted"}, from ? `${from} · ` : "", "updated ", when(a.updated_at))),
-    h("span", {}, a.owner),
-    a.shared_at ? pill("ok", "✓", "Marked shared") : pill("warn", "…", "Not marked"),
-    safe ? h("button", {onclick: () => copy(a.url), "aria-label": `Copy the link of ${a.title}`}, "Copy link") : null));
+    h("div", {className: "grow"}, artifactTitle(a),
+      h("div", {className: "small muted"}, from ? `${from} · ` : "", t("artifact.updated", {when: when(a.updated_at)}))),
+    h("span", {}, accountName(a.owner)),
+    a.shared_at ? pill("ok", "✓", t("artifact.shared")) : pill("warn", "…", t("artifact.not_shared")),
+    copyLink(a)));
 }
 
 /* By destination: what this account still has to be given, and the command that records it. */
-const ACCESS = {
-  pending: ["warn", "…", "To share"], recheck: ["warn", "↻", "Changed since confirmed"], legacy: ["warn", "?", "Marked shared, not with whom"],
-  sent: ["info", "→", "Sent"], confirmed: ["ok", "✓", "Confirmed"],
-};
+const ACCESS = {pending: ["warn", "…"], recheck: ["warn", "↻"], legacy: ["warn", "?"], sent: ["info", "→"], confirmed: ["ok", "✓"]};
 const TODO = ["pending", "recheck", "legacy"];
 const selected = new Set();
 const quote = s => /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'"'"'`)}'`;
@@ -4904,7 +5319,8 @@ const quote = s => /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'"'"'
 function byDestination(counts) {
   const f = filters.access = Object.assign({show: "todo", record: "sent"}, filters.access);
   if (!counts[f.to]) f.to = (D.accounts.find(a => a.is_desktop && counts[a.name]) || {name: Object.keys(counts)[0]}).name;
-  const left = n => counts[n].all ? `${counts[n].open} to share, ${counts[n].all - counts[n].open} older` : "nothing to share";
+  const left = name => counts[name].all ? t("artifacts.left", {account: accountName(name), open: counts[name].open, older: counts[name].all - counts[name].open}) :
+    t("artifacts.left_none", {account: accountName(name)});
   let chosenFor = f.to;
   const bar = (found, render) => {
     if (D.export) return null;
@@ -4917,38 +5333,38 @@ function byDestination(counts) {
     return h("div", {className: "card batch"},
       h("div", {className: "tools"},
         h("button", {"data-key": "all", disabled: !found.length, onclick: () => { found.forEach(a => all ? selected.delete(a.url) : selected.add(a.url)); render(); }},
-          all ? "Select none" : `Select all ${found.length}`),
-        email ? h("button", {onclick: () => copy(email), title: email}, `Copy ${f.to}'s email`) : null,
-        h("label", {}, "Record as", h("select", {"data-key": "record", onchange: e => { f.record = e.target.value; remember(); render(); }},
-          [["sent", "Sent"], ["confirmed", "Confirmed"], ["pending", "To share"]].map(([v, t]) => h("option", {value: v, selected: v === f.record}, t))))),
+          all ? t("artifacts.select_none") : t("artifacts.select_all", {n: found.length})),
+        email ? h("button", {onclick: () => copy(email), title: email}, t("artifacts.copy_email", {account: accountName(f.to)})) : null,
+        h("label", {}, t("artifacts.record"), h("select", {"data-key": "record", onchange: e => { f.record = e.target.value; remember(); render(); }},
+          ["sent", "confirmed", "pending"].map(v => h("option", {value: v, selected: v === f.record}, t(`access.${v}`)))))),
       links.length ? command(`claude-relay artifacts access ${links.map(quote).join(" ")} --to ${quote(f.to)} --state ${f.record}`) :
-        h("p", {className: "small muted"}, "Share on claude.ai, then select what you shared to get the command that records it."));
+        h("p", {className: "small muted"}, t("artifacts.record_help")));
   };
-  const draw = (a, render) => {
-    const from = a.sessions.map(id => byId.get(id)).filter(Boolean).map(nameOf).join(", ");
-    const safe = a.url && a.url.startsWith("https://");
+  const row = (a, render) => {
+    const from = sessionsOf(a).join(", ");
+    const state = a.access[f.to];
     return h("li", {}, h("div", {className: "row"},
-      safe ? h("label", {className: "pick"}, h("input", {type: "checkbox", "data-key": `pick ${a.url}`, checked: selected.has(a.url), "aria-label": `Select ${a.title}`,
+      isLink(a) ? h("label", {className: "pick"}, h("input", {type: "checkbox", "data-key": `pick ${a.url}`, checked: selected.has(a.url), "aria-label": t("artifact.select", {title: titleOf(a)}),
         onchange: e => { if (e.target.checked) selected.add(a.url); else selected.delete(a.url); render(); }})) : null,
-      h("div", {className: "grow"},
-        safe ? h("a", {className: "title", href: a.url, target: "_blank", rel: "noopener noreferrer"}, a.title) : h("span", {className: "title"}, a.title),
-        h("div", {className: "small muted"}, from ? `${from} · ` : a.open ? "" : "older or archived session · ", "updated ", when(a.updated_at))),
-      pill(...ACCESS[a.access[f.to]]),
-      safe ? h("button", {onclick: () => copy(a.url), "aria-label": `Copy the link of ${a.title}`}, "Copy link") : null));
+      h("div", {className: "grow"}, artifactTitle(a),
+        h("div", {className: "small muted"}, from ? `${from} · ` : a.open ? "" : [t("artifact.older"), " · "], t("artifact.updated", {when: when(a.updated_at)}))),
+      pill(...ACCESS[state], t(`access.${state}`)),
+      copyLink(a)));
   };
   return [
-    h("p", {className: "muted intro"}, "claude.ai keeps an artifact in the account that published it, and does not say who has it. This is what was recorded here."),
+    h("p", {className: "muted intro"}, t("artifacts.intro_access")),
     filtered({
-      id: "access", rows: D.artifacts, noun: "artifact", draw, bar, group: a => `Published by ${a.owner}`,
+      id: "access", rows: D.artifacts, noun: "artifact", row, bar, group: a => t("artifacts.group", {account: accountName(a.owner)}),
       controls: [
-        {key: "to", label: "Destination", required: true, options: Object.keys(counts).map(n => [n, `${n}: ${left(n)}`])},
-        {key: "show", label: "Show", options: [["todo", "To share"], ["sent", "Sent"], ["confirmed", "Confirmed"]]},
-        {type: "search", key: "q", label: "Search"},
-        {type: "check", key: "closed", label: "Also older or archived sessions"}],
+        {key: "to", label: t("list.destination"), options: Object.keys(counts).map(n => [n, left(n)])},
+        {key: "show", label: t("list.show"), all: t("list.all_artifacts"),
+          options: [["todo", t("access.pending")], ["sent", t("access.sent")], ["confirmed", t("access.confirmed")]]},
+        {type: "search", key: "q", label: t("list.search")},
+        {type: "check", key: "closed", label: t("list.closed")}],
       match: (a, x) => {
         const state = a.access[x.to];
         return state !== "owner" && (!x.show || (x.show === "todo" ? TODO.includes(state) : state === x.show)) && (x.closed || a.open) &&
-          has(x.q, a.title, a.owner, a.url || "", ...a.sessions.map(id => byId.has(id) ? nameOf(byId.get(id)) : ""));
+          has(x.q, titleOf(a), accountName(a.owner), a.url || "", ...sessionsOf(a));
       },
       order: rows => rows.sort((a, b) => a.owner.localeCompare(b.owner) || (b.updated_at || "").localeCompare(a.updated_at || "")),
     })];
@@ -4958,30 +5374,31 @@ function artifacts() {
   const counts = D.artifact_counts.by_destination;
   if (counts && Object.keys(counts).length) return byDestination(counts);
   return [
-    h("p", {className: "muted intro"}, "claude.ai keeps an artifact in the account that published it. The mark says someone recorded it as shared, not with whom."),
+    h("p", {className: "muted intro"}, t("artifacts.intro")),
     filtered({
-      id: "artifacts", rows: D.artifacts, noun: "artifact", draw: artifactRow,
-      controls: [{type: "search", key: "q", label: "Search"}, {key: "owner", label: "Published by", options: options(D.artifacts, "owner")},
-        {type: "check", key: "open", label: "Recent sessions only"}, {type: "check", key: "unshared", label: "Not marked only"}],
+      id: "artifacts", rows: D.artifacts, noun: "artifact", row: artifactRow,
+      controls: [{type: "search", key: "q", label: t("list.search")},
+        {key: "owner", label: t("list.owner"), all: t("list.all_accounts"), options: options(D.artifacts, "owner", accountName)},
+        {type: "check", key: "open", label: t("list.recent")}, {type: "check", key: "unshared", label: t("list.not_shared")}],
       match: (a, f) => is(a.owner, f.owner) && (!f.open || a.open) && (!f.unshared || !a.shared_at) &&
-        has(f.q, a.title, a.owner, a.url || "", ...a.sessions.map(id => byId.has(id) ? nameOf(byId.get(id)) : "")),
+        has(f.q, titleOf(a), accountName(a.owner), a.url || "", ...sessionsOf(a)),
       order: rows => rows,
     })];
 }
 
 /* Usage */
-const MEASURES = {output: "Output tokens", input: "Input tokens", cache_read: "Cache read tokens", cache_write: "Cache write tokens", requests: "Requests"};
-const GROUPS = {account: "Account", project: "Project", model: "Model", host: "Machine", activity: "Activity", origin: "Who asked"};
-const ACTIVITY = {test: "Tests and checks", edit: "Editing", agent: "Starting agents", shell: "Shell", web: "Web", mcp: "Connected tools (MCP)",
-  read: "Reading and searching", other: "Other tools", reply: "Reply only"};
+const MEASURES = ["output", "input", "cache_read", "cache_write", "requests"];
+const GROUPS = ["account", "project", "model", "host", "activity", "origin"];
 const TOP = 8;
-const compact = n => new Intl.NumberFormat("en", {notation: "compact", maximumFractionDigits: 1}).format(n);
-const exact = r => Object.entries(MEASURES).map(([k, name]) => `${name}: ${r[k].toLocaleString("en")}`).join("\n");
+const exact = r => MEASURES.map(k => `${t(`measure.${k}`)}: ${format.number.format(r[k])}`).join("\n");
 function keyName(group, key) {
-  if (key === null || key === undefined) return {account: "Unassigned", host: "Unknown machine"}[group] || "Unknown";
-  if (group === "host") return key === "local" ? "This machine" : key;
-  if (group === "origin") return key === "subagent" ? "Subagents" : "Sessions";
-  return group === "activity" ? ACTIVITY[key] || key : key;
+  const known = key !== null && key !== undefined;
+  if (group === "account") return known ? accountName(key) : t("account.none");
+  if (group === "host") return !known ? t("usage.unknown_machine") : key === "local" ? t("machine.this") : hostName(key);
+  if (!known) return t("usage.unknown");
+  if (group === "origin") return t(`origin.${key}`);
+  if (group === "activity") return t(`activity.${key}`);
+  return group === "project" ? alias(key) : key;
 }
 function usageGroup(group, report, measure) {
   const rows = [...report.by[group]].sort((a, b) => b[measure] - a[measure]);
@@ -4989,81 +5406,101 @@ function usageGroup(group, report, measure) {
   const top = rows.slice(0, rows.length > TOP + 1 ? TOP : TOP + 1);
   const rest = rows.slice(top.length);
   const shown = top.map(r => [keyName(group, r.key), r]);
-  if (rest.length) shown.push([`${rest.length} others`, rest.reduce((sum, r) => Object.fromEntries(Object.keys(MEASURES).map(k => [k, (sum[k] || 0) + r[k]])), {})]);
+  if (rest.length) shown.push([t("usage.others", {n: rest.length}), rest.reduce((sum, r) => Object.fromEntries(MEASURES.map(k => [k, (sum[k] || 0) + r[k]])), {})]);
   const most = Math.max(1, ...shown.map(([, r]) => r[measure]));
-  return h("section", {className: "card"}, h("table", {}, h("caption", {}, GROUPS[group]),
+  const share = n => ` ${n / total < 0.01 ? "<" : ""}${format.percent.format(Math.max(0.01, n / total))}`;
+  return h("section", {className: "card"}, h("table", {}, h("caption", {}, t(`group.${group}`)),
     h("tbody", {}, shown.map(([name, r]) => h("tr", {title: exact(r)}, h("th", {scope: "row"}, name,
       h("div", {className: "track", "aria-hidden": "true"}, h("div", {className: "bar", width: `${100 * r[measure] / most}%`}))),
-      h("td", {}, compact(r[measure]), h("span", {className: "small muted"}, total && r[measure] ? ` ${r[measure] / total < 0.01 ? "<1" : Math.round(100 * r[measure] / total)}%` : "")))))));
+      h("td", {}, format.compact.format(r[measure]), h("span", {className: "small muted"}, total && r[measure] ? share(r[measure]) : "")))))));
 }
 function usage() {
-  if (!D.usage) return [h("div", {className: "card"}, h("p", {}, D.export ? "There was no token history when this copy was made." :
-    "There is no token history yet. This command counts the tokens in the transcripts on this machine. It uses no tokens, and the first time can take minutes."),
+  if (!D.usage) return [h("div", {className: "card"}, h("p", {}, D.export ? t("usage.none_export") : t("usage.none")),
     command("claude-relay observe refresh"))];
   const f = filters.usage = Object.assign({days: "7", measure: "output"}, filters.usage);
   const body = h("div", {});
   const choice = (key, label, choices) => h("label", {}, label, h("select", {onchange: e => { f[key] = e.target.value; remember(); render(); }},
-    choices.map(([v, t]) => h("option", {value: v, selected: v === f[key]}, t))));
+    choices.map(([v, name]) => h("option", {value: v, selected: v === f[key]}, name))));
   function render() {
     const r = D.usage.find(u => String(u.days) === f.days) || D.usage[0];
     const c = r.coverage;
     body.replaceChildren(
-      h("dl", {className: "tiles"}, Object.entries(MEASURES).map(([k, name]) => h("div", {title: r.totals[k].toLocaleString("en")}, h("dt", {}, name), h("dd", {}, compact(r.totals[k]))))),
-      r.totals.requests ? h("div", {className: "groups"}, Object.keys(GROUPS).map(g => usageGroup(g, r, f.measure))) :
-        h("p", {className: "empty"}, "No request in this period."),
-      h("h2", {}, "What this does not say"),
+      h("dl", {className: "tiles"}, MEASURES.map(k => h("div", {title: format.number.format(r.totals[k])}, h("dt", {}, t(`measure.${k}`)), h("dd", {}, format.compact.format(r.totals[k]))))),
+      r.totals.requests ? h("div", {className: "groups"}, GROUPS.map(g => usageGroup(g, r, f.measure))) :
+        h("p", {className: "empty"}, t("usage.empty")),
+      h("h2", {}, t("usage.limits")),
       h("ul", {className: "notes"}, [
-        `${plural(c.unassigned, "request")} with no known account.`,
-        c.conflicts ? `${plural(c.conflicts, "request")} left out, because the copies of each did not agree.` : null,
-        c.without_id ? `${plural(c.without_id, "line")} skipped, with no request id.` : null,
-        c.partial_sessions ? `${plural(c.partial_sessions, "session")} with subagents that Claude Desktop did not copy to this machine.` : null,
-        ...c.notes].filter(Boolean).map(t => h("li", {}, t))));
+        t("usage.unassigned", {n: c.unassigned}),
+        c.conflicts ? t("usage.conflicts", {n: c.conflicts}) : null,
+        c.without_id ? t("usage.without_id", {n: c.without_id}) : null,
+        c.partial_sessions ? t("usage.partial", {n: c.partial_sessions}) : null,
+        ...c.notes.map(said)].filter(Boolean).map(text => h("li", {}, text))));
   }
   render();
-  return [h("div", {className: "tools"}, choice("days", "Period", D.usage.map(u => [String(u.days), u.days === 1 ? "24 hours" : `${u.days} days`])),
-    choice("measure", "Compare by", Object.entries(MEASURES))),
-    h("p", {className: "small muted"}, "Transcripts read ", when(D.usage_coverage.refreshed_at), "."), body,
+  return [h("div", {className: "tools"},
+    choice("days", t("usage.period"), D.usage.map(u => [String(u.days), u.days === 1 ? t("usage.day") : t("usage.days", {n: u.days})])),
+    choice("measure", t("usage.compare"), MEASURES.map(k => [k, t(`measure.${k}`)]))),
+    h("p", {className: "small muted"}, t("usage.read", {when: when(D.usage_coverage.refreshed_at)})), body,
     D.export ? null : command("claude-relay observe refresh")];
 }
 
-/* The page */
-const VIEWS = {overview: ["Overview", overview, D.attention.length], sessions: ["Sessions", sessions, D.sessions.length],
-  artifacts: ["Artifacts", artifacts, D.artifacts.length], usage: ["Usage", usage, 0]};
+/* The page. Its frame is made once, so the language selector keeps the focus; draw() fills it in the page's language. */
+const VIEWS = {overview: [overview, D.attention.length], sessions: [sessions, D.sessions.length],
+  artifacts: [artifacts, D.artifacts.length], usage: [usage, 0]};
 const main = h("main", {id: "main", tabIndex: -1});
-const links = Object.entries(VIEWS).map(([id, [name, , n]]) =>
-  h("a", {href: `#${id}`}, name, n ? h("span", {className: "count"}, String(n)) : null));
+const made = h("p", {className: "small muted"});
+const languageName = h("span", {});
+const selector = h("select", {id: "language", onchange: e => { chosen = e.target.value; speak(chosen); remember(); draw(); }},
+  LANGUAGES.map(code => h("option", {value: code, lang: code, selected: code === lang}, t(`language.${code}`))));
+const nav = h("nav", {});
+const old = h("div", {className: "note", hidden: true});
+const notices = h("div", {});
+const footer = h("footer", {});
+app.append(h("div", {className: "wrap"},
+  h("header", {}, h("h1", {}, "claude-relay"), h("div", {className: "row"}, made, h("label", {className: "language"}, languageName, selector))),
+  nav, old, notices, main, footer), toast);
+
 function show() {
   const id = VIEWS[location.hash.slice(1)] ? location.hash.slice(1) : "overview";
-  links.forEach(a => a.getAttribute("href") === `#${id}` ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
-  main.replaceChildren(...VIEWS[id][1]().flat(9).filter(Boolean));
+  nav.querySelectorAll("a").forEach(a => a.getAttribute("href") === `#${id}` ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
+  main.replaceChildren(...VIEWS[id][0]().flat(9).filter(Boolean));
   opened = null;
-  document.title = `${VIEWS[id][0]} · claude-relay`;
+  document.title = `${t(`view.${id}`)} · claude-relay`;
 }
-const old = h("div", {className: "note", hidden: true});
 function age() {
-  for (const t of document.querySelectorAll("time")) t.textContent = relative(t.dateTime);
+  for (const time of document.querySelectorAll("time")) time.textContent = relative(time.dateTime);
   const late = Date.now() - new Date(D.generated_at) > 15 * 60000;
-  if (late && old.hidden) old.append(`This page is from ${full(D.generated_at)}. It does not update by itself.`, command("claude-relay dashboard --open") || "");
+  if (late && old.hidden) old.replaceChildren(t("page.old", {time: full(D.generated_at)}), command("claude-relay dashboard --open") || "");
   old.hidden = !late;
 }
-const problems = D.warnings.filter(w => w.code !== "watch_stale").map(w => ({
-  source_unreadable: `Could not read the ${w.detail || "one of the sources"}. What comes from it is missing here.`,
-  access_unreadable: `${w.detail || "The artifact access file cannot be used"}. It was left as it is, and what was shared with each account is not shown.`,
-  history_unavailable: `The token history was not read: ${w.detail || "it cannot be used"}.`,
-  index_not_saved: "Could not save the dashboard's index, so the next run will be slow again.",
-}[w.code] || w.code));
-app.append(h("div", {className: "wrap"},
-  h("header", {}, h("h1", {}, "claude-relay"),
-    h("p", {className: "small muted"}, D.export ? "Redacted copy · " : "", `${full(D.generated_at)} (${zone})`)),
-  h("nav", {"aria-label": "Views"}, links), old, problems.map(p => h("div", {className: "note"}, p)), main,
-  h("footer", {}, `claude-relay ${D.relay_version}. Read from files on this machine: opening or refreshing this page uses no tokens.`)), toast);
+const problem = w => ({
+  source_unreadable: () => w.detail ? t("warning.source", {source: t(`source.${w.detail}`)}) : t("warning.a_source"),
+  access_unreadable: () => t("warning.access", {why: said(w.detail) || t("warning.access_why")}),
+  history_unavailable: () => t("warning.history", {why: said(w.detail) || t("warning.history_why")}),
+  index_not_saved: () => t("warning.index"),
+}[w.code] || (() => w.code))();
+function draw() {
+  const unfolded = new Set([...main.querySelectorAll("details[open]")].map(d => d.dataset.id));
+  document.documentElement.lang = lang;
+  made.textContent = `${D.export ? `${t("page.redacted")} · ` : ""}${full(D.generated_at)} (${zone})`;
+  languageName.textContent = t("page.language");
+  nav.setAttribute("aria-label", t("page.views"));
+  nav.replaceChildren(...Object.entries(VIEWS).map(([id, [, n]]) =>
+    h("a", {href: `#${id}`}, t(`view.${id}`), n ? h("span", {className: "count"}, format.number.format(n)) : null)));
+  notices.replaceChildren(...D.warnings.filter(w => w.code !== "watch_stale").map(w => h("div", {className: "note"}, problem(w))));
+  footer.textContent = t("page.footer", {version: D.relay_version});
+  show();
+  main.querySelectorAll("details").forEach(d => { d.open = d.open || unfolded.has(d.dataset.id); });
+  old.hidden = true;  // age() writes it again
+  age();
+}
 window.addEventListener("hashchange", () => {
+  limits = {};
   show();
   if (document.activeElement === document.body) main.focus();  // the link that led here is gone
   window.scrollTo(0, 0);
 });
-show();
-age();
+draw();
 setInterval(age, 60000);"""
 
 

@@ -211,6 +211,24 @@ class AccountTests(DashboardCase):
         self.assertEqual({n: (a["is_shell"], a["is_next_run"]) for n, a in acc.items()},
                          {"work": (False, True), "home": (False, False)})
 
+    def spans(self):
+        return [(s["account"], round((self.now - epoch(s["from"])) / DAY, 1), s["to"] and round((self.now - epoch(s["to"])) / DAY, 1))
+                for s in self.h.snapshot()["sign_ins"]]
+
+    def test_the_sign_ins_are_spans_that_end_where_the_next_begins(self):
+        n = self.now
+        self.h.config("work", "home")
+        self.assertEqual(self.spans(), [])
+        history = [[n - 9 * DAY, "acct-work"], [n - 6 * DAY, "home"], [n - 5 * DAY, "acct-home"], [n - 4 * DAY, "0123456789ab"],
+                   ["x", "bad"], [n - DAY, "acct-home"]]
+        self.h.watch_state("home", history)
+        spans = [("work", 9.0, 6.0), ("home", 6.0, 4.0), ("unlinked 01234567", 4.0, 1.0)]  # two in a row on one account are one
+        self.assertEqual(self.spans(), spans + [("home", 1.0, None)])
+        self.h.watch_state("home", history, desktop_at=n - DAY / 2)  # `watch` stopped: nobody knows what came after
+        self.assertEqual(self.spans(), spans + [("home", 1.0, 0.5)])
+        self.h.watch_state("home", history, desktop_at=None)
+        self.assertEqual(self.spans(), spans + [("home", 1.0, 1.0)])
+
     def test_without_a_desktop_account_an_unlinked_one_is_not_the_current_one(self):
         self.h.write("config.json", {"accounts": [{"name": "work", "store": "keychain"}]})
         self.h.watch_state(None)
@@ -467,6 +485,7 @@ class PassiveTests(DashboardCase):
         snap = json.loads(data)
         self.assertTrue(snap["export"])
         self.assertEqual((snap["sessions"][0]["project"], snap["sessions"][0]["host"]), ("Project 1", "Host 1"))
+        self.assertEqual([(s["account"], s["to"]) for s in snap["sign_ins"]], [("home", None)])
         self.assertEqual(self.h.relay("dashboard", "--export", str(out)).returncode, 0)  # its own export
         out.write_text("<html>mine</html>")
         r = self.h.relay("dashboard", "--export", str(out))

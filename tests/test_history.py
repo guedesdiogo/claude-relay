@@ -1,6 +1,7 @@
 """Tests for `claude-relay observe`: token counts by request, read once from the transcripts on this machine."""
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -261,6 +262,74 @@ class GroupTests(HistoryCase):
             self.assertTrue(relay.is_check(command), command)
         for command in ("git commit -m 'fix the test'", "cat pytest.ini", "ls tests", "echo lint", "grep -r test .", ""):
             self.assertFalse(relay.is_check(command), command)
+
+
+class DayTests(HistoryCase):
+    """`usage_days`: 14 blocks of 24 hours that end at the last refresh."""
+    def days(self):
+        self.refresh()
+        return self.h.snapshot()["usage_days"]
+
+    def test_each_request_is_in_its_block(self):
+        n = self.now
+        self.put("a/s1.jsonl", line("now", n + 20, 1), line("today", n - HOUR, 2), line("yesterday", n - 30 * HOUR, 4),
+                 line("first", n - 13 * DAY - HOUR, 8), line("older", n - 15 * DAY, 16),
+                 line("odd", n - HOUR, 32), line("odd", n - HOUR, 32, usage={"input_tokens": 9}))
+        days = self.days()
+        self.assertEqual(days["totals"]["output"], [8] + [0] * 11 + [4, 3])
+        self.assertEqual(days["totals"]["requests"], [1] + [0] * 11 + [1, 2])
+        self.assertEqual([(r["key"], r["output"][-2:]) for r in days["by"]["project"]], [("tool", [4, 3])])
+
+    def test_the_blocks_add_up_to_each_period_in_every_group(self):
+        n = self.now
+        self.h.session("home", "r1", sshConfig={"sshHost": "devbox"}, originCwd="/srv/api")
+        for i in range(28):
+            self.put(f"a/s{i}.jsonl", line(f"r{i}", n - i * DAY / 2 - 60, i + 1, tools=[("Bash", "ls"), ("Read", "")][:i % 3]))
+        self.put("ssh-1/r1.jsonl", *[line(f"h{i}", n - i * DAY - 60, 100, session="r1") for i in range(14)])
+        days, usage = self.days(), self.h.snapshot()["usage"]
+        for report in usage:
+            for group, rows in dict(report["by"], totals=[dict(report["totals"], key=None)]).items():
+                blocks = {r["key"]: r for r in days["by"].get(group) or [dict(days["totals"], key=None)]}
+                for row in rows:
+                    for count in relay.COUNTS:
+                        self.assertEqual(sum(blocks[row["key"]][count][-report["days"]:]), row[count], (group, row["key"], count))
+
+    def test_they_end_at_the_last_refresh(self):
+        self.put("a/s1.jsonl", line("r1", self.now - 2 * DAY - HOUR, 5), line("r2", self.now - 15 * DAY + HOUR, 7))
+        self.refresh()
+        db = sqlite3.connect(str(self.h.relay_home / "history.sqlite3"))
+        with db:  # as if it had been two days ago
+            db.execute("INSERT OR REPLACE INTO requests SELECT 'old', at - 13.4 * 86400, session, subagent, desktop, host, project, model, "
+                       "input, output, cache_read, cache_write, activity, conflict FROM requests WHERE id = 'r1'")
+            db.execute("UPDATE meta SET value = value - ?", (2 * DAY,))
+        db.close()
+        snap = self.h.snapshot()
+        self.assertEqual(snap["usage_days"]["totals"]["output"], [5] + [0] * 12 + [5])
+        self.assertEqual(snap["usage_days"]["to"], snap["usage_coverage"]["refreshed_at"])
+        self.assertEqual([u["totals"]["output"] for u in snap["usage"]], [0, 5, 5])  # these still end at now
+
+    def test_no_history_has_no_days(self):
+        self.assertIsNone(self.h.snapshot()["usage_days"])
+        self.put("a/s1.jsonl", {"type": "summary"})
+        self.assertEqual(self.days()["totals"]["requests"], [0] * 14)
+
+    def test_the_export_hides_a_project_only_the_days_have(self):
+        self.put("a/s1.jsonl", line("r1", self.now - 3 * DAY), line("r2", self.now - 13 * DAY, cwd="/Users/x/hidden-one"))
+        self.refresh()
+        db = sqlite3.connect(str(self.h.relay_home / "history.sqlite3"))
+        with db:  # in the 14 days before the refresh, and out of the 14 days before now
+            db.execute("UPDATE requests SET at = at - 2 * 86400, host = 'devbox-secret' WHERE id = 'r2'")
+            db.execute("UPDATE meta SET value = value - ?", (2 * DAY,))
+        db.close()
+        self.assertIn("hidden-one", [r["key"] for r in self.h.snapshot()["usage_days"]["by"]["project"]])
+        out = self.h.root / "x.html"
+        self.assertEqual(self.h.relay("dashboard", "--export", str(out)).returncode, 0)
+        page = out.read_text()
+        for secret in ("hidden-one", "devbox-secret", '"tool"'):
+            self.assertNotIn(secret, page)
+        days = json.loads(re.search(r'id="data">(.*?)</script>', page, re.S).group(1))["usage_days"]
+        self.assertEqual({r["key"] for r in days["by"]["project"]}, {"Project 1", "Project 2"})
+        self.assertEqual({r["key"] for r in days["by"]["host"]}, {"local", "Host 2"})
 
 
 class CommandTests(HistoryCase):

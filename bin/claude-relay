@@ -4149,6 +4149,23 @@ def sign_ins(state):
             if isinstance(h, list) and len(h) == 2 and number(h[0]) and isinstance(h[1], str)]
 
 
+def sign_in_spans(cfg, state, now):
+    """Which account was signed in to Claude Desktop, from when to when, oldest first. The last one has no end while
+    `watch` reports it; when `watch` stopped, it ends at the last report."""
+    spans = []
+    for since, account in sign_ins(state):
+        name = account_label(cfg, account)
+        if spans and spans[-1]["account"] == name:
+            continue
+        if spans:
+            spans[-1]["to"] = utc(since)
+        spans.append({"account": name, "from": utc(since), "to": None})
+    seen = number(state.get("desktop_at")) or 0
+    if spans and now - seen > DESKTOP_FRESH:
+        spans[-1]["to"] = utc(max(seen, since))
+    return spans
+
+
 def cmd_observe_refresh():
     now = time.time()
     since = now - HISTORY_DAYS * 86400
@@ -4269,13 +4286,33 @@ def usage_reports(db, cfg, cards, periods, now):
     return sorted(reports, key=lambda r: r["days"])
 
 
-def history_reports(cfg, logical, periods, now):
-    """(reports, None), or (None, why) like open_history."""
+def usage_days(reports):
+    """The last HISTORY_DAYS blocks of 24 hours, oldest first, from the reports of 1, 2… days up to one moment. A block is a
+    report less the one a day shorter, so the blocks add up to the reports in every group."""
+    def blocks(rows):  # the counts of one key, by number of days
+        return {k: [longer[k] - shorter[k] for shorter, longer in zip([nothing] + rows, rows)][::-1] for k in COUNTS}
+
+    nothing = dict.fromkeys(COUNTS, 0)
+    by = {}
+    for group, longest in reports[-1]["by"].items():  # the longest has every key
+        found = [{r["key"]: r for r in report["by"][group]} for report in reports]
+        by[group] = [dict({"key": r["key"]}, **blocks([rows.get(r["key"], nothing) for rows in found])) for r in longest]
+    return {"to": reports[-1]["to"], "totals": blocks([r["totals"] for r in reports]), "by": by}
+
+
+def history_reports(cfg, logical, periods, now, days=False):
+    """(reports, None), or (None, why) like open_history. With `days`, the first is (reports, usage_days up to the last
+    refresh): nothing after it was read, and a block that ended at `now` would show that as no use."""
     db, why = open_history()
     if db is None:
         return None, why
     try:
-        return usage_reports(db, cfg, card_facts(logical), periods, now), None
+        cards = card_facts(logical)
+        reports = usage_reports(db, cfg, cards, periods, now)
+        if not days:
+            return reports, None
+        read = to_epoch_ms(reports[0]["refreshed_at"], 0) / 1000
+        return (reports, usage_days(usage_reports(db, cfg, cards, range(1, HISTORY_DAYS + 1), read)) if read else None), None
     except Exception as e:
         if type(e).__module__ != "sqlite3":
             raise
@@ -4368,7 +4405,8 @@ def dashboard_snapshot(now):
         if why:
             warnings.append({"code": "access_unreadable", "detail": why})
     artifacts = artifact_rows(cfg, arts, logical, {s["id"] for s in sessions}, access, now)
-    usage, why = history_reports(cfg, logical, (1, 7, HISTORY_DAYS), now)
+    measured, why = history_reports(cfg, logical, (1, 7, HISTORY_DAYS), now, days=True)
+    usage, by_day = measured or (None, None)
     if why:
         warnings.append({"code": "history_unavailable", "detail": why})
     return {
@@ -4378,7 +4416,7 @@ def dashboard_snapshot(now):
         "artifact_counts": {"total": len(artifacts), "pending": sum(not a["shared_at"] for a in artifacts),
                             "by_destination": None if access is None else access_counts(artifacts)},
         "attention": attention_rows(accounts, hosts, sessions, handoffs, warnings, now),
-        "usage": usage, "warnings": warnings,
+        "sign_ins": sign_in_spans(cfg, state, now), "usage": usage, "usage_days": by_day, "warnings": warnings,
         "usage_coverage": {"refreshed_at": usage[0]["refreshed_at"], "files": usage[0]["coverage"]["files"]} if usage else None,
     }
 
@@ -4433,10 +4471,17 @@ def redacted(snap):
     def pick(row, *keys):
         return {k: row[k] for k in keys}
 
-    measured = snap["usage"][-1]["by"] if snap["usage"] else {"project": [], "host": []}  # the longest period has them all
-    projects = aliases([s["project"] for s in snap["sessions"]] + [r["key"] for r in measured["project"]], "Project")
-    hosts = dict(aliases((n for n in [h["name"] for h in snap["hosts"]] + [r["key"] for r in measured["host"]]
-                          if n != "local"), "Host"), local="local")
+    def measured(group):  # the longest period has them all, and the days may start before it
+        return [r["key"] for u in (snap["usage"] or [])[-1:] + [snap["usage_days"]] if u for r in u["by"][group]]
+
+    def renamed(by):
+        return {k: [dict(pick(r, *COUNTS), key=names.get(r["key"]) if names else r["key"]) for r in by[k]]
+                for k, names in (("account", None), ("project", projects), ("model", None), ("host", hosts),
+                                 ("activity", None), ("origin", None))}
+
+    projects = aliases([s["project"] for s in snap["sessions"]] + measured("project"), "Project")
+    hosts = dict(aliases((n for n in [h["name"] for h in snap["hosts"]] + measured("host") if n != "local"), "Host"),
+                 local="local")
     ids = {s["id"]: f"s{n}" for n, s in enumerate(snap["sessions"], 1)}
     out = pick(snap, "schema_version", "relay_version", "generated_at", "sessions_omitted", "artifact_counts")
     out["export"] = True
@@ -4459,11 +4504,12 @@ def redacted(snap):
     out["warnings"] = [{"code": w["code"], "detail": None} for w in snap["warnings"]]
     out["usage"] = snap["usage"] and [dict(
         pick(u, "schema_version", "days", "from", "to", "refreshed_at", "totals"),
-        by={k: [dict(pick(r, *COUNTS), key=names.get(r["key"]) if names else r["key"]) for r in u["by"][k]]
-            for k, names in (("account", None), ("project", projects), ("model", None), ("host", hosts),
-                             ("activity", None), ("origin", None))},
+        by=renamed(u["by"]),
         coverage=pick(u["coverage"], "files", "conflicts", "unassigned", "without_id", "partial_sessions", "notes"))
         for u in snap["usage"]]
+    days = snap["usage_days"]
+    out["usage_days"] = days and dict(pick(days, "to"), totals=pick(days["totals"], *COUNTS), by=renamed(days["by"]))
+    out["sign_ins"] = [pick(s, "account", "from", "to") for s in snap["sign_ins"]]
     out["usage_coverage"] = snap["usage_coverage"] and pick(snap["usage_coverage"], "refreshed_at", "files")
     return out
 

@@ -1,10 +1,12 @@
 """End-to-end tests for `claude-relay desktop`: run the real CLI against a fake HOME directory."""
+import fcntl
 import hashlib
 import json
 import os
 import pwd
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1258,6 +1260,151 @@ class LoginSwitchTests(unittest.TestCase):
                 log.unlink(missing_ok=True)
                 self.run_desktop()
                 self.assertEqual(self.calls(log)[0][2], expected)
+
+
+class BackupTests(unittest.TestCase):
+    """`desktop` copies the card folder before a move and keeps the newest copies (`desktop_backups`)."""
+
+    def setUp(self):
+        self.h = FakeHome()
+        self.h.add_card("acctA", "orgA", "S1")
+        self.h.login("acctB", "orgB")
+
+    def tearDown(self):
+        self.h.cleanup()
+
+    def beside(self):
+        """The names beside the card folder that start like a backup's."""
+        return sorted(p.name for p in self.h.cards.parent.glob("claude-code-sessions_backup*"))
+
+    def add(self, *names):
+        for name in names:
+            folder = self.h.cards.parent / name
+            folder.mkdir()
+            (folder / "card.json").write_text("{}")
+        return list(names)
+
+    def add_backups(self, *stamps):
+        return self.add(*(f"claude-code-sessions_backup_{stamp}" for stamp in stamps))
+
+    def move(self, *args):
+        """Run `desktop`; returns its output and the names of the backups it made."""
+        before = set(self.beside())
+        r = self.h.run("--existing-cards-only", *args)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout, [n for n in self.beside() if n not in before]
+
+    def test_the_five_newest_backups_stay(self):
+        old = self.add_backups(*(f"2026100{day}_120000" for day in range(1, 8)))
+        for age, name in enumerate(old):  # the names give the order, not the folders' times
+            os.utime(self.h.cards.parent / name, (2_000_000_000 - age, 2_000_000_000 - age))
+        out, made = self.move()
+        self.assertEqual(len(made), 1)
+        self.assertEqual(self.beside(), sorted(old[-4:] + made))
+        self.assertIn("Deleted 3 old backup(s)", out)
+        backup = self.h.cards.parent / made[0]
+        self.assertEqual([str(f.relative_to(backup)) for f in backup.rglob("*.json")],
+                         ["acctA/orgA/local_S1.json"])  # as it was before the move
+
+    def test_nothing_is_deleted_up_to_the_limit(self):
+        old = self.add_backups(*(f"2026100{day}_120000" for day in range(1, 5)))
+        out, made = self.move()
+        self.assertEqual(self.beside(), sorted(old + made))
+        self.assertNotIn("Deleted", out)
+
+    def test_only_names_desktop_gives_are_deleted(self):
+        self.assertEqual(self.h.relay("config", "desktop_backups", "1").returncode, 0)
+        stamp = "claude-code-sessions_backup_20261001_120000"
+        others = self.add(f"{stamp}_keep", f"{stamp} 2", f"{stamp}.123.partial", f"{stamp}_1", f"{stamp}_02",
+                          f"{stamp}_", "claude-code-sessions_backup_20261001", "claude-code-sessions_backup_2026100_120000",
+                          "claude-code-sessions_backup_\u0662\u0660261001_120000", "claude-code-sessions_backup",
+                          f"my-{stamp}", "other_backup_20261001_120000")
+        parent = self.h.cards.parent
+        (parent / "claude-code-sessions_backup_20261002_120000").write_text("a file")
+        target = parent / "elsewhere"
+        target.mkdir()
+        (target / "card.json").write_text("{}")
+        (parent / "claude-code-sessions_backup_20261003_120000").symlink_to(target)
+        before = sorted(p.name for p in parent.iterdir())
+        self.add_backups("20261001_120000", "20261001_120000_2", "20261001_120000_10")
+        out, made = self.move()
+        self.assertNotIn("Could not delete", out)  # nor tried to
+        self.assertEqual(sorted(p.name for p in parent.iterdir()), sorted(before + made))
+        for folder in [*others, "elsewhere"]:
+            self.assertTrue((parent / folder / "card.json").exists(), folder)
+
+    def test_backups_of_the_same_second_are_ordered_by_number(self):
+        self.assertEqual(self.h.relay("config", "desktop_backups", "3").returncode, 0)
+        old = self.add_backups("20261001_120000", "20261001_120000_2", "20261001_120000_9", "20261001_120000_10")
+        _, made = self.move()
+        self.assertEqual(self.beside(), sorted(old[-2:] + made))
+
+    def test_the_new_backup_stays_when_the_clock_went_back(self):
+        old = self.add_backups(*(f"2099010{day}_120000" for day in range(1, 7)))
+        _, made = self.move()
+        self.assertEqual(len(made), 1)
+        self.assertEqual(self.beside(), sorted(old[-4:] + made))
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_a_copy_that_fails_leaves_no_folder_and_deletes_no_backup(self):
+        old = self.add_backups(*(f"2026100{day}_120000" for day in range(1, 8)))
+        card = self.h.cards / "acctA" / "orgA" / "local_S1.json"
+        card.chmod(0)
+        r = self.h.run("--existing-cards-only")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.beside(), old)
+
+    @unittest.skipIf(os.geteuid() == 0, "root deletes everything")
+    def test_a_backup_that_cannot_be_deleted_does_not_fail_the_move(self):
+        old = self.add_backups(*(f"2026100{day}_120000" for day in range(1, 7)))
+        locked = self.h.cards.parent / old[0]
+        locked.chmod(0o500)
+        try:
+            out, made = self.move()
+        finally:
+            locked.chmod(0o700)
+        self.assertEqual(self.beside(), sorted([old[0]] + old[-4:] + made))
+        self.assertIn(f"Could not delete the old backup {locked}", out)
+        self.assertIn("Deleted 1 old backup(s)", out)
+        self.assertEqual([c["cliSessionId"] for c in self.h.cards_of("acctB", "orgB")], ["S1"])
+
+    def test_the_setting_changes_how_many_stay(self):
+        old = self.add_backups(*(f"2026100{day}_120000" for day in range(1, 8)))
+        self.assertEqual(self.h.relay("config", "desktop_backups").stdout.strip(), "5")
+        r = self.h.relay("config", "desktop_backups", "-1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("desktop_backups must be 0", r.stdout + r.stderr)
+        self.assertEqual(self.h.relay("config", "desktop_backups", "0").returncode, 0)
+        _, first = self.move()
+        self.assertEqual(self.beside(), sorted(old + first))  # 0 keeps them all
+        self.assertEqual(self.h.relay("config", "desktop_backups", "2").returncode, 0)
+        _, second = self.move()
+        self.assertEqual(self.beside(), sorted(first + second))
+
+    def test_runs_without_a_backup_delete_nothing(self):
+        old = self.add_backups(*(f"2026100{day}_120000" for day in range(1, 8)))
+        for option in ("--dry-run", "--no-backup"):
+            with self.subTest(option=option):
+                self.assertEqual(self.move(option)[1], [])
+                self.assertEqual(self.beside(), old)
+
+    @unittest.skipUnless(sys.platform == "darwin", "APFS clones")
+    def test_a_backup_shares_its_blocks_with_the_cards(self):
+        def device_offset(path):
+            with open(path, "rb") as f:
+                os.fsync(f.fileno())
+                # F_LOG2PHYS_EXT with a packed struct log2phys: flags, bytes to look at, offset in the file
+                return struct.unpack("=Iqq", fcntl.fcntl(f, 65, struct.pack("=Iqq", 0, 4096, 0)))[2]
+
+        card = self.h.cards / "acctA" / "orgA" / "local_S1.json"
+        plain = self.h.root / "plain-copy"
+        plain.write_bytes(card.read_bytes())
+        _, made = self.move()
+        clone = self.h.cards.parent / made[0] / "acctA" / "orgA" / "local_S1.json"
+        self.assertEqual(clone.read_bytes(), card.read_bytes())
+        self.assertEqual(clone.stat().st_mtime_ns, card.stat().st_mtime_ns)
+        self.assertNotEqual(device_offset(plain), device_offset(card))
+        self.assertEqual(device_offset(clone), device_offset(card))
 
 
 if __name__ == "__main__":

@@ -78,7 +78,8 @@ Two fields in the snapshot, so also in `--json`. Nothing else in it changes.
 "usage_days": {"to": "…Z",
                "totals": {"requests": [14 numbers], "input": […], "output": […], "cache_read": […], "cache_write": […]},
                "by": {"account": [{"key": "work", "requests": [14 numbers], …}], "project": […], "model": […],
-                      "host": […], "activity": […], "origin": […]}}
+                      "host": […], "activity": […], "origin": […]},
+               "coverage": {"unassigned": [14 numbers], "conflicts": […], "partial_sessions": […]}}
 ```
 
 **`sign_ins`** comes from `watch`'s record in state.json, the one the snapshot already reads, oldest first. `watch` keeps the

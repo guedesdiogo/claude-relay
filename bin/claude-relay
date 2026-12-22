@@ -4286,18 +4286,22 @@ def usage_reports(db, cfg, cards, periods, now):
     return sorted(reports, key=lambda r: r["days"])
 
 
+DAY_COVERAGE = ("unassigned", "conflicts", "partial_sessions")  # what the coverage says of a period; the rest is of the history
+
+
 def usage_days(reports):
     """The last HISTORY_DAYS blocks of 24 hours, oldest first, from the reports of 1, 2… days up to one moment. A block is a
-    report less the one a day shorter, so the blocks add up to the reports in every group."""
-    def blocks(rows):  # the counts of one key, by number of days
-        return {k: [longer[k] - shorter[k] for shorter, longer in zip([nothing] + rows, rows)][::-1] for k in COUNTS}
+    report less the one a day shorter, so the blocks add up to the reports in every group and in the coverage."""
+    def blocks(rows, keys=COUNTS):  # the counts of one key, by number of days
+        return {k: [longer[k] - shorter[k] for shorter, longer in zip([dict.fromkeys(keys, 0)] + rows, rows)][::-1] for k in keys}
 
     nothing = dict.fromkeys(COUNTS, 0)
     by = {}
     for group, longest in reports[-1]["by"].items():  # the longest has every key
         found = [{r["key"]: r for r in report["by"][group]} for report in reports]
         by[group] = [dict({"key": r["key"]}, **blocks([rows.get(r["key"], nothing) for rows in found])) for r in longest]
-    return {"to": reports[-1]["to"], "totals": blocks([r["totals"] for r in reports]), "by": by}
+    return {"to": reports[-1]["to"], "totals": blocks([r["totals"] for r in reports]), "by": by,
+            "coverage": blocks([r["coverage"] for r in reports], DAY_COVERAGE)}
 
 
 def history_reports(cfg, logical, periods, now, days=False):
@@ -4508,7 +4512,8 @@ def redacted(snap):
         coverage=pick(u["coverage"], "files", "conflicts", "unassigned", "without_id", "partial_sessions", "notes"))
         for u in snap["usage"]]
     days = snap["usage_days"]
-    out["usage_days"] = days and dict(pick(days, "to"), totals=pick(days["totals"], *COUNTS), by=renamed(days["by"]))
+    out["usage_days"] = days and dict(pick(days, "to"), totals=pick(days["totals"], *COUNTS), by=renamed(days["by"]),
+                                       coverage=pick(days["coverage"], *DAY_COVERAGE))
     out["sign_ins"] = [pick(s, "account", "from", "to") for s in snap["sign_ins"]]
     out["usage_coverage"] = snap["usage_coverage"] and pick(snap["usage_coverage"], "refreshed_at", "files")
     return out
@@ -5495,7 +5500,8 @@ const byReturn = (a, b) => atLimit(b) - atLimit(a) || (a.until || "9").localeCom
 const ranked = () => [...D.accounts].sort((a, b) => inUse(b) - inUse(a) || free(b) - free(a) || b.configured - a.configured ||
   (free(a) ? (weekOf(a) === null) - (weekOf(b) === null) || weekOf(a) - weekOf(b) : token(b) - token(a) || byReturn(a, b)));
 function answer() {
-  const rows = ranked().filter(a => a.configured || inUse(a)), current = rows.find(inUse), able = a => free(a) || token(a);
+  const rows = ranked().filter(a => a.configured || inUse(a)), current = rows.find(inUse);
+  const able = a => free(a) || !!current && token(a);  // without Claude Desktop there is only `claude-relay run`
   const next = rows.find(a => a !== current && able(a)), blocked = rows.filter(a => !able(a)).sort(byReturn);
   const kind = !rows.length ? "none" : !current ? (next ? "run" : "wait") : current.is_desktop === null ? "stale" :
     able(current) || answers(current) ? "stay" : next ? "switch" : "wait";
@@ -5614,6 +5620,10 @@ function openSession(s) {
   view.day = null;
   view.open = new Set([s.id]);
 }
+function openArtifacts(to) {
+  filters.access = Object.assign({}, filters.access, {to, show: "todo", q: ""});
+  selected.clear();
+}
 function waiting() {
   const current = D.accounts.find(inUse), counts = D.artifact_counts.by_destination || {};
   const owed = current && counts[current.name];
@@ -5633,7 +5643,7 @@ function waiting() {
       t("wait.host_step", {when: when((D.hosts.find(x => x.name === a.host) || {}).last_contact_at)}))),
     stopped.length && item("stop", t("wait.stopped", {n: stopped.length}), t("wait.stopped_step"), rows("stopped", stopped)),
     listed.length && item("redo", t("wait.listed", {n: listed.length}), t("wait.listed_step"), rows("listed", listed)),
-    owed && owed.open && item("page", h("a", {className: "jump", href: "#artifacts"},
+    owed && owed.open && item("page", h("a", {className: "jump", href: "#artifacts", onclick: () => openArtifacts(current.name)},
       t("wait.artifacts", {n: owed.open, account: accountName(current.name)})), t("wait.artifacts_step")),
   ].filter(Boolean);
   return h("section", {}, h("h2", {}, t("wait.title")), items.length ? h("ul", {className: "wait"}, items) :
@@ -5885,7 +5895,7 @@ function artifacts() {
       clock(a.updated_at),
       h("div", {}, isLink(a) ? h("a", {className: "name", href: a.url, target: "_blank", rel: "noopener noreferrer"},
         title, "\u2060", icon("out")) : h("span", {className: "name"}, title),
-        h("div", {className: "sub"}, sessionsOf(a).join(", ") || t("artifact.older"))),
+        h("div", {className: "sub"}, sessionsOf(a).join(", ") || (a.open ? "" : t("artifact.older")))),
       ACCESS[state] ? badge(...ACCESS[state], t(`access.${state}`)) : h("span", {}),
       isLink(a) ? copyButton(a.url, t("copy.link"), t("copy.link_done"), "ghost") : null);
   }
@@ -6002,7 +6012,7 @@ function usage() {
       ...(rest.length ? [{name: t("usage.others", {n: rest.length}), r: rest.map(p => p.r).reduce(add)}] : [])];
     const more = moreButton("usage", parts, first, parts.length, () => `group ${f.group}`, render);
     box.replaceChildren(chart(all, rows, {n, last, most, median, more}),
-      h("div", {className: "two"}, unusual(all, median), unsaid(D.usage.find(u => u.days === n).coverage)), table(all, rows));
+      h("div", {className: "two"}, unusual(all, median), unsaid(last)), table(all, rows));
   }
 
   function chart(all, rows, {n, last, most, median, more}) {
@@ -6075,10 +6085,15 @@ function usage() {
     return h("section", {}, h("h2", {}, t("usage.unusual")),
       found.length ? h("ul", {className: "found"}, found.map(item)) : h("p", {className: "sub"}, t("usage.usual")));
   }
-  const unsaid = c => h("section", {}, h("h2", {}, t("usage.limits")), h("ul", {className: "found sub"},
-    [...c.notes.map(said), t("usage.unassigned", {n: c.unassigned}), c.conflicts && t("usage.conflicts", {n: c.conflicts}),
-      c.without_id && t("usage.without_id", {n: c.without_id}),
-      c.partial_sessions && t("usage.partial", {n: c.partial_sessions})].filter(Boolean).map(text => h("li", {}, coded(text)))));
+  /* Of the period shown, which ends at the last refresh as the totals do. */
+  const unsaid = last => {
+    const [unassigned, conflicts, partial] = ["unassigned", "conflicts", "partial_sessions"].map(k => last(days.coverage[k]));
+    const {notes, without_id: skipped} = D.usage[0].coverage;
+    return h("section", {}, h("h2", {}, t("usage.limits")), h("ul", {className: "found sub"},
+      [...notes.map(said), t("usage.unassigned", {n: unassigned}), conflicts && t("usage.conflicts", {n: conflicts}),
+        skipped && t("usage.without_id", {n: skipped}), partial && t("usage.partial", {n: partial})]
+        .filter(Boolean).map(text => h("li", {}, coded(text)))));
+  };
   const table = (all, rows) => {
     const open = box.querySelector("details[open]"), title = t("usage.table");
     const first = h("tr", {}, h("th", {scope: "col"}, t("usage.until")), all.map((_, i) => h("th", {scope: "col"}, day(end(i)))));

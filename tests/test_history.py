@@ -279,6 +279,7 @@ class DayTests(HistoryCase):
         self.assertEqual(days["totals"]["output"], [8] + [0] * 11 + [4, 3])
         self.assertEqual(days["totals"]["requests"], [1] + [0] * 11 + [1, 2])
         self.assertEqual([(r["key"], r["output"][-2:]) for r in days["by"]["project"]], [("tool", [4, 3])])
+        self.assertEqual(days["coverage"]["conflicts"], [0] * 13 + [1])
 
     def test_the_blocks_add_up_to_each_period_in_every_group(self):
         n = self.now
@@ -288,6 +289,8 @@ class DayTests(HistoryCase):
         self.put("ssh-1/r1.jsonl", *[line(f"h{i}", n - i * DAY - 60, 100, session="r1") for i in range(14)])
         days, usage = self.days(), self.h.snapshot()["usage"]
         for report in usage:
+            for key in relay.DAY_COVERAGE:
+                self.assertEqual(sum(days["coverage"][key][-report["days"]:]), report["coverage"][key], key)
             for group, rows in dict(report["by"], totals=[dict(report["totals"], key=None)]).items():
                 blocks = {r["key"]: r for r in days["by"].get(group) or [dict(days["totals"], key=None)]}
                 for row in rows:
@@ -301,12 +304,15 @@ class DayTests(HistoryCase):
         with db:  # as if it had been two days ago
             db.execute("INSERT OR REPLACE INTO requests SELECT 'old', at - 13.4 * 86400, session, subagent, desktop, host, project, model, "
                        "input, output, cache_read, cache_write, activity, conflict FROM requests WHERE id = 'r1'")
+            db.execute("UPDATE requests SET desktop = 0")  # no account is known for them
             db.execute("UPDATE meta SET value = value - ?", (2 * DAY,))
         db.close()
         snap = self.h.snapshot()
         self.assertEqual(snap["usage_days"]["totals"]["output"], [5] + [0] * 12 + [5])
         self.assertEqual(snap["usage_days"]["to"], snap["usage_coverage"]["refreshed_at"])
         self.assertEqual([u["totals"]["output"] for u in snap["usage"]], [0, 5, 5])  # these still end at now
+        self.assertEqual(snap["usage_days"]["coverage"]["unassigned"], [1] + [0] * 12 + [1])
+        self.assertEqual(snap["usage"][0]["coverage"]["unassigned"], 0)
 
     def test_no_history_has_no_days(self):
         self.assertIsNone(self.h.snapshot()["usage_days"])

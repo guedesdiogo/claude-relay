@@ -111,7 +111,8 @@ Times are UTC, ISO 8601; the page shows them in local time. Unknown is null, nev
 | `warnings[]` | `code` and `detail`: `source_unreadable`, `watch_stale`, `index_not_saved`; in C `access_unreadable`; in B `history_unavailable` | A, C, B |
 
 **Accounts**
-- `is_desktop` is `desktop` in state.json. It is null, not true, when `desktop_at` is older than `DESKTOP_FRESH`.
+- `is_desktop` is `desktop` in state.json, a name or the id of an account that had none at `watch`'s last pass. It is
+  null, not true, when `desktop_at` is older than `DESKTOP_FRESH`.
 - A new terminal has two answers. `is_shell`: plain `claude` follows Claude Desktop's account through
   `claude.env`, spent or not, unless `follow_desktop` is off. `is_next_run`: the account `claude-relay run` starts
   on, by the choice it makes. Neither looks for the account's token, and the page says so.

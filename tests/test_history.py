@@ -137,6 +137,27 @@ class CountTests(HistoryCase):
         self.assertEqual(self.total(), (1, 3))
         self.assertEqual(self.report()["coverage"]["without_id"], 1)
 
+    def test_a_damaged_transcript_does_not_stop_the_rest(self):
+        t = self.now - HOUR
+        damaged = {"a session id that is no file name": line("bad", t, session="a/b"),
+                   "a session id that is no text": line("bad", t, session="\ud800")}
+        for count in (float("nan"), float("inf"), 10 ** 30):
+            damaged[f"a count of {count}"] = line("bad", t, session="r1", usage={"input_tokens": count})
+        for name, entry in damaged.items():
+            with self.subTest(name):
+                self.put("ssh-1/agent-1.jsonl", entry)
+                self.put("a/s1.jsonl", line(name, t), mode="a")
+                self.assertIn("Not counted: 1 damaged transcript.", self.refresh())
+                self.assertIn(name, self.rows())
+                self.assertNotIn("bad", self.rows())
+
+    def test_a_damaged_card_does_not_stop_the_refresh(self):
+        self.put("a/s1.jsonl", line("r1", self.now - HOUR))
+        self.assertNotIn("Not counted", self.refresh())
+        self.h.session("home", "s1", originCwd="/Users/x/\ud800")
+        self.refresh()
+        self.assertEqual(self.rows()["r1"][3], "tool")
+
     def test_nothing_of_the_conversation_is_kept(self):
         self.put("a/s1.jsonl", line("r1", self.now - HOUR, tools=[("Bash", f"cat {SECRET}"), "Read"]))
         self.refresh()
@@ -192,6 +213,32 @@ class GroupTests(HistoryCase):
         self.put("ssh-1/r1.jsonl", {"type": "derived-from", "sessions": [{"via": "subprocess"}]}, line("a", t))
         self.put("ssh-1/agent-1.jsonl", line("b", t, session="r1"))
         self.assertEqual(self.by("account"), {None: 2})
+
+    def test_a_host_subagent_read_before_its_parents_copy(self):
+        t = self.now - HOUR
+        self.put("ssh-1/agent-1.jsonl", line("a", t, session="r1"))
+        self.put("ssh-2/agent-2.jsonl", line("b", t, session="r2"))
+        self.assertEqual(self.by("account"), {"home": 2})
+        self.put("ssh-1/r1.jsonl", {"type": "derived-from", "sessions": [{"via": "subprocess"}]})
+        self.put("ssh-2/r2.jsonl", {"type": "derived-from", "sessions": [{"via": "launch"}]})
+        self.assertEqual(self.by("account"), {None: 1, "home": 1})
+
+    def test_copies_that_differ_only_in_who_started_them(self):
+        t = self.now - HOUR
+        self.put("a/s1.jsonl", line("r1", t), line("r2", t, entrypoint="cli"))
+        self.refresh()
+        self.put("b/s1.jsonl", line("r1", t, entrypoint="cli"), line("r2", t))
+        self.assertEqual(self.by("account"), {None: 2})  # whichever was read first
+
+    def test_a_card_that_comes_later_says_the_project_of_a_local_session(self):
+        t = self.now - HOUR
+        self.put("a/s1.jsonl", line("a", t))
+        self.put("a/s2.jsonl", line("b", t))
+        self.assertEqual(self.by("project"), {"tool": 2})
+        self.h.session("home", "s1", originCwd="/Users/x/zsite")
+        self.h.session("home", "s2", originCwd="/Users/x/zsite")
+        self.put("a/s1.jsonl", line("c", t), mode="a")  # and nothing new in s2
+        self.assertEqual((self.by("project"), self.by("host")), ({"zsite": 3}, {"local": 3}))
 
     def test_a_card_that_comes_later_says_the_host_and_the_project(self):
         self.put("ssh-1/r1.jsonl", line("a", self.now - HOUR))

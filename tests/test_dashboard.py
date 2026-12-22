@@ -200,6 +200,22 @@ class AccountTests(DashboardCase):
         self.assertEqual({n: (a["is_desktop"], a["configured"]) for n, a in acc.items()},
                          {"work": (False, True), "unlinked acct-new": (True, False)})
 
+    def test_an_account_linked_after_the_last_pass_is_the_current_one(self):
+        self.h.config("work", "home")
+        self.h.watch_state("work")
+        state = json.loads((self.h.relay_home / "state.json").read_text())
+        self.h.write("state.json", dict(state, desktop="acct-home"))  # it had no name when `watch` published it
+        acc = {a["name"]: a for a in self.h.snapshot()["accounts"]}
+        self.assertEqual({n: a["is_desktop"] for n, a in acc.items()}, {"work": False, "home": True})
+        # A terminal and `run` follow it only after the next pass.
+        self.assertEqual({n: (a["is_shell"], a["is_next_run"]) for n, a in acc.items()},
+                         {"work": (False, True), "home": (False, False)})
+
+    def test_without_a_desktop_account_an_unlinked_one_is_not_the_current_one(self):
+        self.h.write("config.json", {"accounts": [{"name": "work", "store": "keychain"}]})
+        self.h.watch_state(None)
+        self.assertEqual([(a["name"], a["is_desktop"]) for a in self.h.snapshot()["accounts"]], [("work", False)])
+
     def test_the_status_line_times_each_window(self):
         old = {"used": 40.0, "resets_at": int(self.now + DAY), "at": self.now - 9 * 3600}
         self.h.config("home")

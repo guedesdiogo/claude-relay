@@ -130,6 +130,15 @@ class AccountTests(DashboardCase):
         self.assertIn("watch_stale", [w["code"] for w in snap["warnings"]])
         self.assertIn("watch_stale", [a["kind"] for a in snap["attention"]])
 
+    def test_an_unlinked_desktop_account_is_still_the_current_one(self):
+        self.h.config("work")
+        self.h.watch_state("work")
+        state = json.loads((self.h.relay_home / "state.json").read_text())
+        self.h.write("state.json", dict(state, desktop="acct-new"))  # `watch` publishes the id when it has no name
+        acc = {a["name"]: a for a in self.h.snapshot()["accounts"]}
+        self.assertEqual({n: (a["is_desktop"], a["configured"]) for n, a in acc.items()},
+                         {"work": (False, True), "unlinked acct-new": (True, False)})
+
     def test_the_status_line_times_each_window(self):
         old = {"used": 40.0, "resets_at": int(self.now + DAY), "at": self.now - 9 * 3600}
         self.h.config("home")
@@ -197,6 +206,8 @@ class SessionTests(DashboardCase):
     def test_one_archived_copy_of_a_tie_archives_the_session(self):
         self.h.session("home", "s1", age=DAY)
         self.h.session("work", "s1", age=DAY, isArchived=True)
+        self.h.session("home", "s3", age=DAY, isArchived=True)
+        self.h.session("work", "s3", age=DAY)
         self.h.session("home", "s2", age=3600)  # it went on in one account after being archived in the other
         self.h.session("work", "s2", age=DAY, isArchived=True)
         self.assertEqual(list(self.sessions()), ["s2"])
@@ -289,7 +300,7 @@ class HandoffTests(DashboardCase):
             {"sessionId": "local_s1", "cliSessionId": "s1", "title": "t", "host": "local", "stoppedAt": self.stop}]})
 
     def handoff(self, *entries):
-        self.h.transcript("s1", [user_entry(self.stop - 9), limit_entry(self.stop, int(self.now + DAY)), *entries],
+        self.h.transcript("s1", [reply_entry(self.stop - 60), user_entry(self.stop - 9), limit_entry(self.stop, int(self.now + DAY)), *entries],
                           age=60)
         snap = self.h.snapshot()
         (row,) = snap["handoffs"]

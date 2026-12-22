@@ -3582,8 +3582,10 @@ def account_rows(cfg, state, emails, sessions, now):
             "reason": block[0] if block else None, "until": utc(block[1]) if block else None,
             "windows": windows, "email": emails.get(name)})
     known = {r["name"] for r in rows}
-    for name in sorted({s["account"] for s in sessions if s["account"]} - known):
-        rows.append({"name": name, "configured": False, "linked": False, "is_desktop": False,
+    current = account_label(cfg, desktop) if isinstance(desktop, str) and desktop not in known else None  # its id
+    for name in sorted(({s["account"] for s in sessions if s["account"]} | ({current} if current else set())) - known):
+        rows.append({"name": name, "configured": False, "linked": False,
+                     "is_desktop": (fresh or None) if name == current else False,
                      "is_shell": False, "is_next_run": False, "status": "unknown", "reason": None, "until": None,
                      "windows": {key: usage_window({}, key, now) for key, _ in WINDOWS}, "email": None})
     for r in rows:

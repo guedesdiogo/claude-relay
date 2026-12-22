@@ -11,6 +11,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 from test_desktop import NOT_AN_ANCESTOR, FakeHome, live_login, token_login
 from test_relay import CLI, load_module
@@ -127,6 +128,62 @@ class WatchHome(FakeHome):
 
     def resume_list(self):
         return json.loads((self.root / ".config" / "claude-relay" / "resume.json").read_text())
+
+
+class CardCacheTests(unittest.TestCase):
+    """`watch` lives for weeks beside thousands of cards, so each one is parsed only when it changed."""
+
+    def setUp(self):
+        self.h = WatchHome()
+        self.h.add_card("acctA", "orgA", "S1", last=1000, publishedArtifacts=[
+            {"url": "https://claude.ai/artifact/one", "title": "One", "updatedAt": 5000}])
+        self.h.add_card("acctB", "orgB", "S2", last=2000)
+        self.cache = {}
+
+    def tearDown(self):
+        self.h.cleanup()
+
+    def read(self):
+        """({cliSessionId: card}, the file names parsed)"""
+        with mock.patch.object(relay, "load_json", wraps=relay.load_json) as load:
+            cards = {c["cliSessionId"]: c for _, c in relay.read_cards(self.h.cards, self.cache)}
+        return cards, sorted(Path(c.args[0]).name for c in load.call_args_list)
+
+    def test_an_unchanged_card_is_parsed_once(self):
+        first, parsed = self.read()
+        self.assertEqual(parsed, ["local_S1.json", "local_S2.json"])
+        self.assertEqual(first["S1"]["publishedArtifacts"][0]["title"], "One")
+        self.assertNotIn("effort", first["S1"])  # only the fields `watch` uses stay in memory
+        self.assertEqual(self.read(), (first, []))
+
+    def test_a_changed_card_is_parsed_again(self):
+        self.read()
+        path = self.h.cards / "acctA" / "orgA" / "local_S1.json"
+        before = path.stat()
+        path.write_text(path.read_text().replace('"One"', '"Two"'))
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))  # same size, same mtime
+        cards, parsed = self.read()
+        self.assertEqual(parsed, ["local_S1.json"])
+        self.assertEqual(cards["S1"]["publishedArtifacts"][0]["title"], "Two")
+
+    def test_a_removed_card_leaves_and_an_unreadable_one_is_tried_again(self):
+        self.read()
+        (self.h.cards / "acctB" / "orgB" / "local_S2.json").unlink()
+        broken = self.h.cards / "acctA" / "orgA" / "local_S3.json"
+        broken.write_text('{"cliSessionId": "S3"')
+        self.assertEqual(sorted(self.read()[0]), ["S1"])
+        self.assertEqual(self.read()[1], ["local_S3.json"])
+        self.assertEqual([p.name for p in self.cache], ["local_S1.json"])
+
+    def test_the_index_and_the_versions_share_one_read(self):
+        history = [[1, "acctA"]]
+        with mock.patch.object(relay, "load_json", wraps=relay.load_json) as load:
+            for _ in range(3):
+                items = relay.scan_artifacts({"accounts": []}, self.h.cards, history)
+                versions = relay.card_versions(self.h.cards)
+        self.assertEqual(load.call_count, 2)
+        self.assertEqual([i["title"] for i in items.values()], ["One"])
+        self.assertEqual(versions, {"s1": {"acctA": (1000, 0)}, "s2": {"acctB": (2000, 0)}})
 
 
 class LimitEntryTests(unittest.TestCase):

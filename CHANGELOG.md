@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `watch` parses a Code-tab card only when the file changed. It used to parse all of them on every pass
+  to find the published artifacts. With thousands of sessions that kept a good part of a CPU core busy
+  all the time.
+
 ## 2.8.0 — 2026-12-13
 
 - Claude Code's own login (`claude /login`) now follows Claude Desktop. A `claude` that gets no

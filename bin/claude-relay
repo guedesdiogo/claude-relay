@@ -2499,12 +2499,40 @@ def desktop_account_at(history, ts):
     return found
 
 
+# What `watch` uses of a Code-tab card. A card is about 100 KB, mostly settings it does not read.
+CARD_FIELDS = ("sessionId", "cliSessionId", "title", "lastActivityAt", "latestUserFrameAt", "publishedArtifacts")
+_CARDS = {}
+
+
+def read_cards(cards_root, cache=_CARDS):
+    """[(path, card)] for every readable Code-tab card, each with only CARD_FIELDS. `cache` ({path: (stamp,
+    card)}) keeps them between calls, so only the cards that changed are parsed: there can be thousands,
+    and `watch` reads them all on every pass. The stamp has the ctime, which no tool sets back."""
+    out, now = [], {}
+    for path in iter_cards(cards_root):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        stamp = (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        known = cache.get(path)
+        if known is None or known[0] != stamp:
+            card = load_json(path)
+            if not isinstance(card, dict):
+                continue
+            known = (stamp, {k: card[k] for k in CARD_FIELDS if k in card})
+        now[path] = known
+        out.append((path, known[1]))
+    cache.clear()
+    cache.update(now)
+    return out
+
+
 def card_versions(cards_root):
     """{cliSessionId: {account: card_version}} for every Code-tab card, in every account."""
     out = {}
-    for path in iter_cards(cards_root):
-        card = load_json(path)
-        if isinstance(card, dict) and card.get("cliSessionId"):
+    for path, card in read_cards(cards_root):
+        if card.get("cliSessionId"):
             versions = out.setdefault(str(card["cliSessionId"]).lower(), {})
             account = path.relative_to(cards_root).parts[0]
             versions[account] = max(versions.get(account, (0, 0)), card_version(card))
@@ -2914,10 +2942,7 @@ def scan_artifacts(cfg, cards_root, history, known=None):
     known = known or {}
     items = {}
     deleted = {}
-    for path in iter_cards(cards_root):
-        card = load_json(path)
-        if not isinstance(card, dict):
-            continue
+    for path, card in read_cards(cards_root):
         gone = deleted.get(path.parent)
         if gone is None:
             gone = deleted[path.parent] = set(deleted_ids(path.parent))

@@ -466,7 +466,7 @@ claude-relay observe report --json         # the same, for a script
 
 Claude Code writes the tokens of each request in its transcripts. `refresh` adds them up in
 `~/.config/claude-relay/history.sqlite3`, and the dashboard's Usage view shows them for 24 hours, 7 and 14 days.
-Only `refresh` reads the transcripts. The first time it reads all of the last 14 days, which can take minutes
+Only `refresh` counts the tokens in the transcripts. The first time it reads all of the last 14 days, which can take minutes
 with many gigabytes; after that it goes on from where it stopped. It uses no tokens.
 
 - **Each request counts once**, although Claude Code repeats it in the transcript. When the copies do not agree,

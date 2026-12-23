@@ -5,7 +5,7 @@ name: Release
 #   2. update CHANGELOG.md
 #   3. push to main
 # This workflow then, only if tag v<version> does not exist yet:
-#   - runs the tests on macOS
+#   - runs the tests on Linux; ci.yml already ran them on macOS before the merge
 #   - creates the tag and the GitHub Release
 #   - publishes the npm package to GitHub Packages
 #   - updates the Homebrew formula in guedesdiogo/homebrew-tap
@@ -54,7 +54,8 @@ jobs:
   test:
     needs: check
     if: needs.check.outputs.release == 'true'
-    runs-on: macos-latest
+    # Not on macOS: GitHub is often short of those machines, and a release would wait for a second one.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

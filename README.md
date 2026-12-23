@@ -168,8 +168,13 @@ While Claude Desktop is on an account that is not linked to a name, `watch` and 
 accounts that are not linked, because one of them may be the one that just stopped. Link them with
 `claude-relay accounts link`.
 
-`run` can still go to another account in that case, when this machine has no token for the one named, when
-`follow_desktop` is off, and on an SSH host, which knows only the usage measured there.
+`run` can still go to another account in that case, when this machine has no token for the one named, and when
+`follow_desktop` is off.
+
+On an SSH host, `run` ranks by the usage measured on every machine that `watch` reaches, so it starts on the account that
+the Mac names. It can still differ in what each machine keeps for itself: the active account, after `claude-relay use NAME`
+or a `run` that moved to another one; the threshold; the order in which you added the accounts; and the tokens. Between two
+passes of `watch`, or while the host cannot be reached, it ranks by the usage it last received.
 
 Set the threshold with `claude-relay config threshold 90`. **`100` means "only switch when the
 limit is actually hit"**.
@@ -302,7 +307,8 @@ owns it.
    at the end of its current turn. To clear a mark, run `claude-relay reset NAME` or
    `claude-relay use NAME` on any of these machines. A new token from `claude-relay accounts add NAME`
    also clears a "token rejected" mark. The next pass clears the mark everywhere. A limit hit after
-   that marks the account again.
+   that marks the account again. Each pass also shares the usage each machine measured, so an account
+   at the threshold on one is skipped on all of them. Only `claude-relay reset NAME` forgets the usage.
 3. It sends a notification that names [the next account](#the-next-account): *"work hit its weekly limit
    until Thu 22 Oct 17:00. Sign Claude Desktop in to home."*
 4. When Claude Desktop is signed in to another account and every session on the Mac and on your
@@ -393,8 +399,8 @@ claude-relay remote add my-server    # a host name that works with plain `ssh my
 ```
 
 From then on, `claude-relay desktop` stops those helpers on each switch (Claude Desktop starts new
-ones with the current account), and `claude-relay watch` keeps the host's exhausted accounts in
-sync with the Mac. Both also switch the host's own Claude Code login to the account Claude Desktop
+ones with the current account), and `claude-relay watch` keeps the host's exhausted accounts and
+usage in sync with the Mac. Both also switch the host's own Claude Code login to the account Claude Desktop
 uses, with the host's token (`claude-relay accounts add NAME` there). It needs key-based SSH login
 (no password prompt). Running sessions on that host are interrupted, so let replies finish before
 switching (`watch` waits for that on its own).
@@ -481,8 +487,9 @@ while with thousands of sessions; the next ones read only what changed.
 
 What it can and cannot know:
 
-- **Usage** comes only from the status line of `claude-relay run`. Claude Desktop does not report it, so
-  an account used only there shows "not measured", which does not mean it is free. Each value has its age.
+- **Usage** comes only from the status line of `claude-relay run`, on this machine and, through `watch`, on your
+  SSH hosts. Claude Desktop does not report it, so an account used only there shows "not measured", which does not
+  mean it is free. The age of a value is since it was first seen: a status line that repeats it does not renew it.
 - **The account of a session** is the one with its newest activity. When several accounts hold the same
   copy, right after a move, it is the one signed in at the time ("likely"), or Unassigned.
 - **When each account was signed in** comes from `watch`, which keeps the last 20 changes. While `watch` is stopped,
@@ -532,7 +539,7 @@ with many gigabytes; after that it goes on from where it stopped. It uses no tok
 | `claude-relay accounts remove NAME` | Forget an account and delete its token. |
 | `claude-relay accounts link NAME ACCOUNT_ID` | Name a Claude Desktop account, so `watch` marks and names it. |
 | `claude-relay use NAME` | Make an account the first choice: [the next account](#the-next-account) while it is free. |
-| `claude-relay reset [NAME]` | Forget recorded usage, so skipped accounts are tried again (on every machine, through `watch`). |
+| `claude-relay reset [NAME]` | Forget recorded usage and marks, so skipped accounts are tried again (on every machine, through `watch`). |
 | `claude-relay config [KEY [VALUE]]` | Show or change settings. |
 | `claude-relay remote add/remove/list HOST` | SSH hosts that `desktop` restarts and `watch` keeps in sync. |
 | `claude-relay remote install HOST` | Copy claude-relay to `~/.local/bin` on the host, with the account names and Desktop links (not the tokens). |
@@ -630,7 +637,11 @@ With no card, or the same activity in two accounts, it belongs to the account Cl
 signed in to at that moment. Marks are merged between machines, and the later
 reset wins. Each mark records when it was made (`since`). Each machine records when each account's
 mark was last cleared (`cleared`). Marks older than the account's last clear are dropped. Marks from
-before 2.2.2 have no `since` and count as older.
+before 2.2.2 have no `since` and count as older. Usage is merged too, one window at a time: the window
+that resets later wins and, when both reset at the same time, the higher percentage, because usage
+only grows until the reset. If it really goes down before that (a bigger plan, for example), the old
+value stays until the reset or until `claude-relay reset NAME`. Each machine records when `reset` last
+forgot an account's usage (`usage_cleared`), and what was measured up to then is dropped everywhere.
 
 The Claude Desktop file format was worked out by observation and may change in any app update.
 
@@ -740,9 +751,14 @@ account than the one that wrote its thinking. See **Thinking** under
 **An account is skipped although it has usage left** — `claude-relay accounts list` shows why and
 until when. `claude-relay reset NAME` makes claude-relay try it again, on every machine `watch`
 reaches. If the reason is "token rejected", add a new token with `claude-relay accounts add NAME`.
+The usage may have been measured on another machine. On a host with 2.10.0 or older, `reset` does not
+hold: type it on the Mac, and update the host with `claude-relay remote install HOST`. Until then, a
+session left open there can bring the old usage back to every machine.
 
 **No usage shown for an account** — Usage comes from Claude Code's status line, which only
-receives it for Pro and Max subscriptions and only after the first reply.
+receives it for Pro and Max subscriptions and only after the first reply. After a `reset`, an account
+in use shows its usage again when the percentage changes. Usage measured on an SSH host arrives with
+the next pass of `watch`.
 
 ---
 

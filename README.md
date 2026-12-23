@@ -140,9 +140,9 @@ If you already have a status line of your own, it is kept and this line is added
 
 | Situation | What claude-relay does |
 | --------- | ---------------------- |
-| The account reaches the **threshold** (95% of the 5-hour or weekly window by default) | Waits for the current reply to finish, then restarts Claude on the next account and resumes the same session. Nothing is interrupted. |
+| The account reaches the **threshold** (95% of the 5-hour or weekly window by default) | Waits for the current reply to finish, then restarts Claude on the [next account](#the-next-account) and resumes the same session. Nothing is interrupted. |
 | The account **hits its limit** in the middle of a reply | Restarts on the next account, resumes the session and sends *"Continue exactly where you left off."* |
-| An account's **token is rejected** (expired or revoked) | Same as above, and skips that account for a day. Fix it with `claude-relay accounts add <name>` again. |
+| An account's **token is rejected** (expired or revoked) | Same as above, and `run` skips that account for a day; for Claude Desktop it still counts, [last](#the-next-account). Fix it with `claude-relay accounts add <name>` again. |
 | A **temporary** "capacity" error (429) | Nothing: that is not your account's limit. Claude retries as usual. |
 | **No other account** is available | Leaves Claude running and shows *no other account available* in the status line. |
 
@@ -164,8 +164,12 @@ account. It is the first of these that is neither blocked nor at the threshold:
 Accounts that tie follow the order in which you added them. So the order is not a priority: an account you keep as a
 spare is used first when its week is the least used. To choose one yourself, run `claude-relay use NAME`.
 
-`run` can still go to another account when this machine has no token for the one named, when `follow_desktop` is off,
-and on an SSH host, which knows only the usage measured there.
+While Claude Desktop is on an account that is not linked to a name, `watch` and the dashboard also leave out your
+accounts that are not linked, because one of them may be the one that just stopped. Link them with
+`claude-relay accounts link`.
+
+`run` can still go to another account in that case, when this machine has no token for the one named, when
+`follow_desktop` is off, and on an SSH host, which knows only the usage measured there.
 
 Set the threshold with `claude-relay config threshold 90`. **`100` means "only switch when the
 limit is actually hit"**.

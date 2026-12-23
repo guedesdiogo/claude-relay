@@ -5527,7 +5527,7 @@ const token = a => because(a, "block.token"), atLimit = a => !free(a) && !becaus
 const reasonOf = a => said(a.reason) || t("account.at_limit");
 const byReturn = (a, b) => atLimit(b) - atLimit(a) || (a.until || "9").localeCompare(b.until || "9");
 /* The one in use; the ones to go to next, in the order Python gives them; the ones left out, by when they are back. */
-const turn = a => a.next_rank || D.accounts.length + 1;
+const turn = a => a.next_rank || 1e9;
 const ranked = () => [...D.accounts].sort((a, b) => inUse(b) - inUse(a) || turn(a) - turn(b) || free(b) - free(a) ||
   b.configured - a.configured || token(b) - token(a) || byReturn(a, b));
 function answer() {

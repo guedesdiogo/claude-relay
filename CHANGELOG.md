@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.11.0 — 2026-12-23
 
 - **Changed: `run` on an SSH host starts on the account that the Mac names.** `watch` now shares the usage each machine
   measured, both ways, as it does with the limits. An SSH host ranks by the usage measured on every machine that `watch`

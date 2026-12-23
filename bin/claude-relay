@@ -4149,6 +4149,23 @@ def sign_ins(state):
             if isinstance(h, list) and len(h) == 2 and number(h[0]) and isinstance(h[1], str)]
 
 
+def sign_in_spans(cfg, state, now):
+    """Which account was signed in to Claude Desktop, from when to when, oldest first. The last one has no end while
+    `watch` reports it; when `watch` stopped, it ends at the last report."""
+    spans = []
+    for since, account in sign_ins(state):
+        name = account_label(cfg, account)
+        if spans and spans[-1]["account"] == name:
+            continue
+        if spans:
+            spans[-1]["to"] = utc(since)
+        spans.append({"account": name, "from": utc(since), "to": None})
+    seen = number(state.get("desktop_at")) or 0
+    if spans and now - seen > DESKTOP_FRESH:
+        spans[-1]["to"] = utc(max(seen, since))
+    return spans
+
+
 def cmd_observe_refresh():
     now = time.time()
     since = now - HISTORY_DAYS * 86400
@@ -4269,13 +4286,37 @@ def usage_reports(db, cfg, cards, periods, now):
     return sorted(reports, key=lambda r: r["days"])
 
 
-def history_reports(cfg, logical, periods, now):
-    """(reports, None), or (None, why) like open_history."""
+DAY_COVERAGE = ("unassigned", "conflicts", "partial_sessions")  # what the coverage says of a period; the rest is of the history
+
+
+def usage_days(reports):
+    """The last HISTORY_DAYS blocks of 24 hours, oldest first, from the reports of 1, 2… days up to one moment. A block is a
+    report less the one a day shorter, so the blocks add up to the reports in every group and in the coverage."""
+    def blocks(rows, keys=COUNTS):  # the counts of one key, by number of days
+        return {k: [longer[k] - shorter[k] for shorter, longer in zip([dict.fromkeys(keys, 0)] + rows, rows)][::-1] for k in keys}
+
+    nothing = dict.fromkeys(COUNTS, 0)
+    by = {}
+    for group, longest in reports[-1]["by"].items():  # the longest has every key
+        found = [{r["key"]: r for r in report["by"][group]} for report in reports]
+        by[group] = [dict({"key": r["key"]}, **blocks([rows.get(r["key"], nothing) for rows in found])) for r in longest]
+    return {"to": reports[-1]["to"], "totals": blocks([r["totals"] for r in reports]), "by": by,
+            "coverage": blocks([r["coverage"] for r in reports], DAY_COVERAGE)}
+
+
+def history_reports(cfg, logical, periods, now, days=False):
+    """(reports, None), or (None, why) like open_history. With `days`, the first is (reports, usage_days up to the last
+    refresh): nothing after it was read, and a block that ended at `now` would show that as no use."""
     db, why = open_history()
     if db is None:
         return None, why
     try:
-        return usage_reports(db, cfg, card_facts(logical), periods, now), None
+        cards = card_facts(logical)
+        reports = usage_reports(db, cfg, cards, periods, now)
+        if not days:
+            return reports, None
+        read = to_epoch_ms(reports[0]["refreshed_at"], 0) / 1000
+        return (reports, usage_days(usage_reports(db, cfg, cards, range(1, HISTORY_DAYS + 1), read)) if read else None), None
     except Exception as e:
         if type(e).__module__ != "sqlite3":
             raise
@@ -4327,7 +4368,7 @@ def cmd_observe_report(args):
 
 def dashboard_snapshot(now):
     """Everything the dashboard shows, as plain data; docs/plans/2026-12-21-dashboard-and-history.md lists the
-    fields. A value that is not known is None."""
+    fields, and 2026-12-22-dashboard-timeline.md the two it added. A value that is not known is None."""
     sources = [source("config", CONFIG_FILE), source("state", STATE_FILE), source("resume list", RESUME_FILE),
                source("artifacts index", ARTIFACTS_FILE), source("Claude Desktop cards", DEFAULT_CARDS, folder=True),
                source("transcripts", DEFAULT_PROJECTS, folder=True)]
@@ -4368,7 +4409,8 @@ def dashboard_snapshot(now):
         if why:
             warnings.append({"code": "access_unreadable", "detail": why})
     artifacts = artifact_rows(cfg, arts, logical, {s["id"] for s in sessions}, access, now)
-    usage, why = history_reports(cfg, logical, (1, 7, HISTORY_DAYS), now)
+    measured, why = history_reports(cfg, logical, (1, 7, HISTORY_DAYS), now, days=True)
+    usage, by_day = measured or (None, None)
     if why:
         warnings.append({"code": "history_unavailable", "detail": why})
     return {
@@ -4378,7 +4420,7 @@ def dashboard_snapshot(now):
         "artifact_counts": {"total": len(artifacts), "pending": sum(not a["shared_at"] for a in artifacts),
                             "by_destination": None if access is None else access_counts(artifacts)},
         "attention": attention_rows(accounts, hosts, sessions, handoffs, warnings, now),
-        "usage": usage, "warnings": warnings,
+        "sign_ins": sign_in_spans(cfg, state, now), "usage": usage, "usage_days": by_day, "warnings": warnings,
         "usage_coverage": {"refreshed_at": usage[0]["refreshed_at"], "files": usage[0]["coverage"]["files"]} if usage else None,
     }
 
@@ -4433,10 +4475,17 @@ def redacted(snap):
     def pick(row, *keys):
         return {k: row[k] for k in keys}
 
-    measured = snap["usage"][-1]["by"] if snap["usage"] else {"project": [], "host": []}  # the longest period has them all
-    projects = aliases([s["project"] for s in snap["sessions"]] + [r["key"] for r in measured["project"]], "Project")
-    hosts = dict(aliases((n for n in [h["name"] for h in snap["hosts"]] + [r["key"] for r in measured["host"]]
-                          if n != "local"), "Host"), local="local")
+    def measured(group):  # the longest period has them all, and the days may start before it
+        return [r["key"] for u in (snap["usage"] or [])[-1:] + [snap["usage_days"]] if u for r in u["by"][group]]
+
+    def renamed(by):
+        return {k: [dict(pick(r, *COUNTS), key=names.get(r["key"]) if names else r["key"]) for r in by[k]]
+                for k, names in (("account", None), ("project", projects), ("model", None), ("host", hosts),
+                                 ("activity", None), ("origin", None))}
+
+    projects = aliases([s["project"] for s in snap["sessions"]] + measured("project"), "Project")
+    hosts = dict(aliases((n for n in [h["name"] for h in snap["hosts"]] + measured("host") if n != "local"), "Host"),
+                 local="local")
     ids = {s["id"]: f"s{n}" for n, s in enumerate(snap["sessions"], 1)}
     out = pick(snap, "schema_version", "relay_version", "generated_at", "sessions_omitted", "artifact_counts")
     out["export"] = True
@@ -4459,11 +4508,13 @@ def redacted(snap):
     out["warnings"] = [{"code": w["code"], "detail": None} for w in snap["warnings"]]
     out["usage"] = snap["usage"] and [dict(
         pick(u, "schema_version", "days", "from", "to", "refreshed_at", "totals"),
-        by={k: [dict(pick(r, *COUNTS), key=names.get(r["key"]) if names else r["key"]) for r in u["by"][k]]
-            for k, names in (("account", None), ("project", projects), ("model", None), ("host", hosts),
-                             ("activity", None), ("origin", None))},
+        by=renamed(u["by"]),
         coverage=pick(u["coverage"], "files", "conflicts", "unassigned", "without_id", "partial_sessions", "notes"))
         for u in snap["usage"]]
+    days = snap["usage_days"]
+    out["usage_days"] = days and dict(pick(days, "to"), totals=pick(days["totals"], *COUNTS), by=renamed(days["by"]),
+                                       coverage=pick(days["coverage"], *DAY_COVERAGE))
+    out["sign_ins"] = [pick(s, "account", "from", "to") for s in snap["sign_ins"]]
     out["usage_coverage"] = snap["usage_coverage"] and pick(snap["usage_coverage"], "refreshed_at", "files")
     return out
 
@@ -4569,20 +4620,36 @@ DASHBOARD_TEXTS = {
     "page.old": ("This page is from {time}. It does not update by itself.",
                  "Esta página é de {time}. Ela não se atualiza sozinha."),
     "page.footer": ("claude-relay {version}. Read from files on this machine: opening or refreshing this page uses no tokens.",
-                    "claude-relay {version}. Os dados vêm de arquivos desta máquina: abrir ou atualizar esta página não gasta tokens."),
+                    "claude-relay {version}. Os dados vêm de arquivos desta máquina: abrir ou atualizar esta página não "
+                    "gasta tokens."),
+    "page.stamp": ("As of {time}", "Foto de {time}"),
     "language.en": ("English", "English"),
     "language.pt-BR": ("Português (Brasil)", "Português (Brasil)"),
-    "view.overview": ("Overview", "Visão geral"),
+    "view.overview": ("Timeline", "Linha do tempo"),
     "view.sessions": ("Sessions", "Sessões"),
     "view.artifacts": ("Artifacts", "Artifacts"),
     "view.usage": ("Usage", "Uso"),
     "time.now_past": ("less than a minute ago", "há menos de um minuto"),
     "time.now_future": ("in less than a minute", "em menos de um minuto"),
     "time.unknown": ("at an unknown time", "em data desconhecida"),
+    "day.today": ("today", "hoje"),
+    "day.today_is": ("Today, {day}", "Hoje, {day}"),
+    "day.yesterday_is": ("Yesterday, {day}", "Ontem, {day}"),
+    "day.unknown": ("Unknown day", "Dia sem registro"),
     "copy.button": ("Copy", "Copiar"),
-    "copy.label": ("Copy {text}", "Copiar {text}"),
-    "copy.done": ("Copied", "Copiado"),
     "copy.failed": ("Could not copy. Select the text instead.", "Não foi possível copiar. Selecione o texto."),
+    "copy.command": ("Copy command", "Copiar comando"),
+    "copy.command_done": ("Command copied. Run it in a terminal.", "Comando copiado. Execute em um terminal."),
+    "copy.update": ("Update", "Atualizar"),
+    "copy.refresh": ("Update the history", "Atualizar histórico"),
+    "copy.reset": ("Clear the mark", "Remover a marca"),
+    "copy.email": ("Copy email", "Copiar e-mail"),
+    "copy.email_of": ("Copy {account}'s email", "Copiar e-mail de {account}"),
+    "copy.email_done": ("Email copied", "E-mail copiado"),
+    "copy.title": ("Copy title", "Copiar título"),
+    "copy.title_done": ("Title copied. Search for it in Claude Desktop.", "Título copiado. Busque no Claude Desktop."),
+    "copy.link": ("Copy link", "Copiar link"),
+    "copy.link_done": ("Link copied", "Link copiado"),
 
     # What could not be read
     "warning.source": ("Could not read this source: {source}. What comes from it is missing here.",
@@ -4611,25 +4678,249 @@ DASHBOARD_TEXTS = {
     "alias.Artifact": ("Artifact {n}", "Artifact {n}"),
     "account.unlinked": ("unlinked {id}", "conta não vinculada {id}"),
     "account.none": ("Unassigned", "Conta não identificada"),
-    "account.unknown": ("unknown account", "conta desconhecida"),
+    "account.desktop": ("Claude Desktop is on this account.", "O Claude Desktop está nesta conta."),
+    "account.desktop_was": ("Claude Desktop was on this account when watch last reported.",
+                            "O Claude Desktop estava nesta conta na última notícia do watch."),
+    "account.shell": ("Plain claude in a new terminal uses it too.", "O claude em um terminal novo também usa esta conta."),
+    "account.next_run": ("claude-relay run would start here (its token was not checked).",
+                         "O claude-relay run começaria por esta conta (o token dela não foi conferido)."),
+    "account.no_link": ("Not linked to a claude-relay account.", "Sem vínculo com uma conta do claude-relay."),
+    "account.at_limit": ("at its limit", "no limite"),
+    "account.answered": ("It answered a session {when}, so the mark may be old.",
+                         "Respondeu a uma sessão {when}, então a marca pode estar velha."),
+    "account.no_session": ("none recent", "nenhuma recente"),
+    "account.blocked": ("Blocked: {reason}. Free {when}.", "Bloqueada: {reason}. Liberação {when}."),
     "artifact.untitled": ("untitled", "sem título"),
+    "artifact.older": ("older or archived session", "sessão antiga ou arquivada"),
+    "artifact.select": ("Select {title}", "Marcar {title}"),
     "session.short": ("Session {id}", "Sessão {id}"),
     "session.unnamed": ("Session", "Sessão"),
+    "session.starred": ("in Claude Desktop", "no Claude Desktop"),
+    "session.likely": ("(likely)", "(provável)"),
+    "session.pin": ("Pin", "Fixar"),
+    "session.unpin": ("Unpin", "Desafixar"),
+    "session.pin_label": ("Pin {session}", "Fixar {session}"),
     "machine.local": ("this machine", "esta máquina"),
-    "machine.this": ("This machine", "Esta máquina"),
+    "machine.here": ("Here", "Aqui"),
+    "machine.contact": ("In contact", "Em contato"),
+    "machine.no_contact": ("No contact", "Sem contato"),
+    "machine.never": ("Never reached", "Nunca contatada"),
+    "machine.not_configured": ("Not configured", "Não configurada"),
+    "machine.sessions": ({"one": "{n} recent session", "other": "{n} recent sessions"},
+                         {"zero": "nenhuma sessão recente", "one": "{n} sessão recente", "other": "{n} sessões recentes"}),
+    "machine.reported": ("watch reported {when}", "última notícia do watch {when}"),
+
+    # The sentence that opens each view
+    "say.no_account": ("No account yet.", "Nenhuma conta ainda."),
+    "say.no_account_sub": ("This command adds the first one.", "Este comando adiciona a primeira."),
+    "say.run": ("claude-relay run starts with {account}.", "O claude-relay run começa por {account}."),
+    "say.run_sub": ("No Claude Desktop account is known on this machine.",
+                    "Nenhuma conta do Claude Desktop é conhecida nesta máquina."),
+    "say.stale": ("watch stopped reporting. The last account seen was {account}.",
+                  "O watch parou de dar notícia. A última conta vista foi {account}."),
+    "say.stale_sub": ("Check the service before you switch accounts.", "Confira o serviço antes de trocar de conta."),
+    "say.stay": ("Stay on {account}. If it stops, go to {next}.", "Continue em {account}. Se ela parar, vá para {next}."),
+    "say.stay_wait": ("Stay on {account}. If it stops, {next} is the first back, {when}.",
+                      "Continue em {account}. Se ela parar, {next} é a primeira a voltar, {when}."),
+    "say.stay_only": ("Stay on {account}.", "Continue em {account}."),
+    "say.stay_sub": ("Claude Desktop does not report its usage, so the limit can come without a warning.",
+                     "O Claude Desktop não informa o uso, então o limite pode chegar sem aviso."),
+    "say.measured_sub": ("It was at {used} of the week, seen {when}.", "Ela estava em {used} da semana, visto {when}."),
+    "say.marked_sub": ("It is marked blocked, but it answered a session {when}. claude-relay run and watch go by the mark "
+                       "until it ends or is cleared.",
+                       "Ela está marcada como bloqueada, mas respondeu a uma sessão {when}. O claude-relay run e o watch "
+                       "seguem a marca até ela vencer ou ser removida."),
+    "say.token_sub": ("claude-relay run cannot use it: its token was refused. Claude Desktop has a login of its own. This "
+                      "command saves a new token.",
+                      "O claude-relay run não consegue usar a conta, porque o token dela foi recusado. O Claude Desktop tem "
+                      "um login próprio. Este comando grava um token novo."),
+    "say.switch": ("Go to {next}. {account} stopped and is back {when}.",
+                   "Vá para {next}. {account} parou e volta {when}."),
+    "say.switch_why": ("Go to {next}. {account} is blocked: {reason}.",
+                       "Vá para {next}. {account} está bloqueada: {reason}."),
+    "say.switch_sub": ("Sign in to Claude Desktop with that account, and watch moves the sessions.",
+                       "Entre no Claude Desktop com essa conta, e o watch leva as sessões."),
+    "say.wait": ("Every account is blocked. {account} is back first, {when}.",
+                 "Todas estão bloqueadas. {account} volta primeiro, {when}."),
+    "say.wait_why": ("{account} is blocked: {reason}.", "{account} está bloqueada: {reason}."),
+    "say.wait_one": ("{account} stopped and is back {when}.", "{account} parou e volta {when}."),
+    "say.wait_sub": ("Then {account}, {when}.", "Depois dela volta {account}, {when}."),
+    "say.sessions": ("{waiting}, {running}.", "{waiting}, {running}."),
+    "say.artifacts": ({"one": "{account} still needs {n} artifact.", "other": "{account} still needs {n} artifacts."},
+                      {"one": "Falta {n} artifact para {account}.", "other": "Faltam {n} artifacts para {account}."}),
+    "say.artifacts_none": ("{account} has everything recorded here.",
+                           "Tudo o que está aqui já foi anotado para {account}."),
+    "say.artifacts_all": ({"one": "{n} artifact.", "other": "{n} artifacts."},
+                          {"zero": "Nenhum artifact.", "one": "{n} artifact.", "other": "{n} artifacts."}),
+    "say.no_usage": ("There is no token history yet.", "Ainda não há histórico de tokens."),
+    "total.output": ("{value} output tokens in {period}.", "{value} tokens de saída em {period}."),
+    "total.input": ("{value} input tokens in {period}.", "{value} tokens de entrada em {period}."),
+    "total.cache_read": ("{value} cache read tokens in {period}.", "{value} tokens lidos do cache em {period}."),
+    "total.cache_write": ("{value} cache write tokens in {period}.", "{value} tokens gravados no cache em {period}."),
+    "total.requests": ("{value} requests in {period}.", "{value} requisições em {period}."),
+    "amount.large": ("{value}", "{value} de"),
+    "change.new": ("new", "novo"),
+    "change.none": ("no change", "sem mudança"),
+    "change.times": ("{n} times", "{n} vezes"),
+
+    # The timeline: a lane per account
+    "lane.label": ("Accounts, from 7 days ago to 7 days ahead", "Contas, de 7 dias atrás a 7 dias à frente"),
+    "lane.now": ("now, {time}", "agora, {time}"),
+    "lane.using": ("in use", "em uso"),
+    "lane.using_at": ("in use, {used} of the week", "em uso, {used} da semana"),
+    "lane.seen": ("last seen {when}", "vista {when}"),
+    "lane.back": ("back {when}", "volta {when}"),
+    "lane.back_at": ("back {time}", "volta {time}"),
+    "lane.mark_until": ("marked until {time}", "marcada até {time}"),
+    "lane.marked": ("marked, but it answers", "marcada, mas responde"),
+    "lane.measured": ("{used}, seen {when}", "{used}, visto {when}"),
+    "lane.not_measured": ("not measured", "não medida"),
+    "lane.no_account": ("not in claude-relay", "fora do claude-relay"),
+    "lane.no_name": ("stops without an account", "paradas sem conta"),
+    "lane.held": ("In use from {from} to {to}", "Em uso de {from} até {to}"),
+    "lane.held_now": ("In use since {from}", "Em uso desde {from}"),
+    "lane.stops": ({"one": "{n} session stopped {time}", "other": "{n} sessions stopped, the first {time}"},
+                   {"one": "{n} sessão parou {time}", "other": "{n} sessões pararam, a primeira {time}"}),
+    "lane.blocked": ("Blocked until {time}", "Bloqueada até {time}"),
+    "lane.resets": ("The week resets {time}", "A semana reinicia {time}"),
+    "lane.key_held": ("in use in Claude Desktop", "em uso no Claude Desktop"),
+    "lane.key_stops": ("sessions that stopped", "sessões que pararam"),
+    "lane.key_blocked": ("blocked", "bloqueada"),
+    "lane.key_resets": ("the week resets", "a semana reinicia"),
+
+    # What waits for a person, and the diary
+    "wait.title": ("Waiting for you", "Esperando por você"),
+    "wait.nothing": ("Nothing is waiting for you.", "Nada está esperando por você."),
+    "wait.watch": ("watch stopped reporting", "O watch parou de dar notícia"),
+    "wait.watch_step": ("Without it, nothing notices an account switch or moves the sessions, and what is here may be out of "
+                        "date.",
+                        "Sem ele, ninguém percebe a troca de conta nem leva as sessões, e o que está aqui pode estar "
+                        "desatualizado."),
+    "wait.host": ("No contact with {host}", "Sem contato com {host}"),
+    "wait.host_step": ("watch last reached it {when}. Its sessions may be out of date.",
+                       "Último contato do watch {when}. As sessões de lá podem estar desatualizadas."),
+    "wait.stopped": ({"one": "{n} session stopped on a limit and is in no resume list",
+                      "other": "{n} sessions stopped on a limit and are in no resume list"},
+                     {"one": "{n} sessão parou no limite, fora da lista de retomada",
+                      "other": "{n} sessões pararam no limite, fora da lista de retomada"}),
+    "wait.stopped_step": ("Open each one in Claude Desktop and reply. A reply uses tokens.",
+                          "Abra cada uma no Claude Desktop e responda. A resposta gasta tokens."),
+    "wait.listed": ({"one": "{n} session was listed to resume and has not replied",
+                     "other": "{n} sessions were listed to resume and have not replied"},
+                    {"one": "{n} sessão listada para retomar, sem resposta",
+                     "other": "{n} sessões listadas para retomar, sem resposta"}),
+    "wait.listed_step": ("Run the claude-relay-resume task in Claude Desktop, or reply in each one. Both use tokens.",
+                         "Execute a tarefa claude-relay-resume no Claude Desktop, ou responda em cada uma. Os dois gastam "
+                         "tokens."),
+    "wait.artifacts": ({"one": "{n} artifact to share with {account}", "other": "{n} artifacts to share with {account}"},
+                       {"one": "{n} artifact por entregar a {account}", "other": "{n} artifacts por entregar a {account}"}),
+    "wait.artifacts_step": ("Only the account that published one can share it.",
+                            "Só a conta que publicou consegue compartilhar cada um."),
+    "diary.next": ("Coming up", "A seguir"),
+    "diary.next_none": ("No return or reset with a known time.", "Nenhuma volta ou reinício com hora conhecida."),
+    "diary.past": ("The last 7 days", "Aconteceu em 7 dias"),
+    "diary.past_none": ("No stop and no account switch.", "Nenhuma parada e nenhuma troca de conta."),
+    "diary.back": ("{account} is back", "{account} volta"),
+    "diary.mark": ("{account}'s mark ends", "A marca de {account} vence"),
+    "diary.resets": ("{account}'s week resets", "A semana de {account} reinicia"),
+    "diary.resets_sub": ("it was at {used}", "estava em {used}"),
+    "diary.switch": ("Switched from {from} to {to}", "Troca de {from} para {to}"),
+    "diary.switch_sub": ("Claude Desktop's account", "conta do Claude Desktop"),
+    "diary.stops": ({"one": "{n} session stopped on a limit", "other": "{n} sessions stopped on a limit"},
+                    {"one": "{n} sessão parou no limite", "other": "{n} sessões pararam no limite"}),
+    "diary.stops_open": ({"one": "{n} still waits for you", "other": "{n} still wait for you"},
+                         {"one": "{n} ainda espera por você", "other": "{n} ainda esperam por você"}),
+    "diary.stops_all": ("all of them replied after", "todas voltaram a responder"),
+    "diary.stops_some": ("{n} of {total} replied after", "{n} de {total} voltaram a responder"),
+    "diary.stale": ({"one": "{n} older stop not shown.", "other": "{n} older stops not shown."},
+                    {"one": "{n} parada mais antiga não aparece aqui.",
+                     "other": "{n} paradas mais antigas não aparecem aqui."}),
+
+    # Each account, machine and source in detail
+    "overview.accounts": ("Each account in detail", "Cada conta em detalhe"),
+    "overview.usage": ("Usage is measured only by the status line of claude-relay run. Claude Desktop does not report it, so "
+                       "“not measured” does not mean free.",
+                       "O uso só é medido pela linha de status do claude-relay run. O Claude Desktop não informa o uso, "
+                       "então “não medida” não quer dizer livre."),
+    "overview.sources": ("Machines, and where this comes from", "Máquinas, e de onde vêm estes dados"),
+    "overview.changed": ("changed {when}", "mudou {when}"),
+    "status.available": ("Available", "Disponível"),
+    "status.unknown": ("Usage unknown", "Uso desconhecido"),
+    "usage_window.used": ("{used} used", "{used} de uso"),
+    "usage_window.never": ("not measured", "sem medição"),
+    "usage_window.reset": ("reset {when}, not measured since", "renovada {when}, sem medição desde então"),
+    "usage_window.seen": ("seen {when}", "visto {when}"),
+    "usage_window.seen_shared": ("seen at least {when}", "visto {when} ou antes"),
+    "usage_window.resets": ("resets {when}", "renova {when}"),
+    "window.five_hour": ("5 hours", "5 horas"),
+    "window.seven_day": ("Week", "Semana"),
+    "fact.state": ("State", "Estado"),
+    "fact.account": ("Account", "Conta"),
+    "fact.active": ("Last activity", "Última atividade"),
+    "fact.transcript": ("Transcript up to", "Transcrição até"),
+    "fact.model": ("Model", "Modelo"),
+    "fact.session": ("Session", "Sessão"),
+    "fact.started_by": ("Started by", "Iniciada por"),
+    "fact.artifacts": ("Artifacts", "Artifacts"),
+    "fact.limit": ("Limit", "Limite"),
+    "fact.unknown": ("unknown", "sem registro"),
+    "fact.status": ("State", "Estado"),
+    "fact.answered": ("But", "Mas"),
+    "fact.role": ("Used by", "Quem usa"),
+    "fact.email": ("Email", "E-mail"),
+    "fact.sessions": ("Sessions", "Sessões"),
+    "fact.starred": ("Starred", "Com estrela"),
+    "source.config": ("config", "configuração"),
+    "source.state": ("state", "estado"),
+    "source.resume list": ("resume list", "lista para retomar"),
+    "source.artifacts index": ("artifacts index", "índice de artifacts"),
+    "source.Claude Desktop cards": ("Claude Desktop cards", "cards do Claude Desktop"),
+    "source.transcripts": ("transcripts", "transcrições"),
+    "read.ok": ("read", "leitura feita"),
+    "read.missing": ("not there", "não existe"),
+    "read.unreadable": ("could not be read", "falha na leitura"),
+
+    # Why an account is blocked
+    "block.limit": ("hit its limit", "atingiu o limite"),
+    "block.usage": ("hit its usage limit", "atingiu o limite de uso"),
+    "block.weekly": ("hit its weekly limit", "atingiu o limite semanal"),
+    "block.five_hour": ("hit its 5-hour limit", "atingiu o limite de 5 horas"),
+    "block.token": ("token rejected", "token recusado"),
+    "block.billing": ("billing problem", "problema de cobrança"),
+    "block.window_5h": ("5h window at {used}%", "janela de 5 horas em {used}%"),
+    "block.window_7d": ("7d window at {used}%", "janela semanal em {used}%"),
 
     # Sessions: the state, how many are in it, and why
-    "state.blocked": ("Blocked", "Bloqueada"),
-    "state.resuming": ("Resuming", "Retomando"),
-    "state.running": ("Running", "Em andamento"),
+    "sessions.archived": ({"one": "{n} archived", "other": "{n} archived"},
+                          {"one": "{n} arquivada", "other": "{n} arquivadas"}),
+    "sessions.older": ({"one": "{n} with no activity in 14 days", "other": "{n} with no activity in 14 days"},
+                       {"one": "{n} sem atividade nos últimos 14 dias", "other": "{n} sem atividade nos últimos 14 dias"}),
+    "sessions.over_cap": ({"one": "{n} over the limit of {cap}", "other": "{n} over the limit of {cap}"},
+                          {"one": "{n} além do limite de {cap}", "other": "{n} além do limite de {cap}"}),
+    "sessions.left_out": ("Not listed: {list}.", "Fora da lista: {list}."),
+    "sessions.waiting": ({"zero": "Nothing waits for you", "one": "{n} session waits for you",
+                          "other": "{n} sessions wait for you"},
+                         {"zero": "Nada espera por você", "one": "{n} sessão espera por você",
+                          "other": "{n} sessões esperam por você"}),
+    "sessions.running": ({"zero": "none running now", "one": "{n} running now", "other": "{n} running now"},
+                         {"zero": "nenhuma rodando agora", "one": "{n} rodando agora", "other": "{n} rodando agora"}),
+    "sessions.recent": ({"one": "{n} recent session.", "other": "{n} recent sessions."},
+                        {"zero": "Nenhuma sessão recente.", "one": "{n} sessão recente.", "other": "{n} sessões recentes."}),
+    "sessions.by_day": ("By the day of the last activity", "Pelo dia da última atividade"),
+    "sessions.key_others": ("the others. Choose a day to see only it", "as outras. Escolha um dia para ver só ele"),
+    "state.blocked": ("Stopped on a limit", "Parada no limite"),
+    "state.resuming": ("Listed to resume", "Listada para retomar"),
+    "state.running": ("Running", "Rodando"),
     "state.paused": ("Paused", "Pausada"),
-    "state.unknown": ("Unknown", "Estado desconhecido"),
-    "tally.blocked": ({"one": "{n} blocked", "other": "{n} blocked"}, {"one": "{n} bloqueada", "other": "{n} bloqueadas"}),
-    "tally.resuming": ({"one": "{n} resuming", "other": "{n} resuming"}, {"one": "{n} retomando", "other": "{n} retomando"}),
-    "tally.running": ({"one": "{n} running", "other": "{n} running"}, {"one": "{n} em andamento", "other": "{n} em andamento"}),
+    "state.unknown": ("Unknown", "Sem registro"),
+    "tally.blocked": ({"one": "{n} stopped", "other": "{n} stopped"},
+                      {"one": "{n} parada no limite", "other": "{n} paradas no limite"}),
+    "tally.resuming": ({"one": "{n} listed to resume", "other": "{n} listed to resume"},
+                       {"one": "{n} listada para retomar", "other": "{n} listadas para retomar"}),
+    "tally.running": ({"one": "{n} running", "other": "{n} running"}, {"one": "{n} rodando", "other": "{n} rodando"}),
     "tally.paused": ({"one": "{n} paused", "other": "{n} paused"}, {"one": "{n} pausada", "other": "{n} pausadas"}),
     "tally.unknown": ({"one": "{n} unknown", "other": "{n} unknown"},
-                      {"one": "{n} em estado desconhecido", "other": "{n} em estado desconhecido"}),
+                      {"one": "{n} sem registro", "other": "{n} sem registro"}),
     "why.limit": ("Its last reply is a usage-limit error.", "A última resposta foi um erro de limite de uso."),
     "why.listed": ("It stopped on a limit and was listed to resume. No reply yet.",
                    "Parou em um limite e entrou na lista para retomar. Ainda não respondeu."),
@@ -4651,149 +4942,37 @@ DASHBOARD_TEXTS = {
     "handoff.resumed": ("Replied after", "Respondeu depois"),
     "handoff.stopped": ("stopped {when}", "parou {when}"),
     "handoff.replied": ("replied {when}", "respondeu {when}"),
+    "place.pinned": ("Pinned", "Fixadas"),
+    "place.waiting": ("Waiting for you", "Esperando por você"),
+    "place.running": ("Running now", "Rodando agora"),
 
-    # Overview: what needs attention
-    "overview.attention": ("Needs attention", "Precisa de atenção"),
-    "overview.nothing": ("Nothing stopped, and nothing is waiting for you.", "Nada parou, e nada está esperando por você."),
-    "attention.watch": ("watch stopped", "watch parado"),
-    "attention.watch_text": ("claude-relay's watch has not reported lately, so Claude Desktop's account and the hosts may be "
-                             "out of date.",
-                             "O watch do claude-relay não dá notícias há algum tempo, então a conta do Claude Desktop e as "
-                             "máquinas podem estar desatualizadas."),
-    "attention.account_text": ("{account} is Claude Desktop's account, and it is blocked: {reason}.",
-                               "{account} é a conta do Claude Desktop e está bloqueada: {reason}."),
-    "attention.host_text": ("{host}: watch last reached it {when}. Its sessions may be out of date.",
-                            "{host}: último contato do watch {when}. As sessões dessa máquina podem estar desatualizadas."),
-    "attention.stopped": ("Stopped", "Parada"),
-    "attention.stopped_text": ("{session} hit a limit {when} and is in no resume list.",
-                               "{session} atingiu um limite {when} e não está em nenhuma lista para retomar."),
-    "attention.not_resumed": ("Not resumed", "Não retomou"),
-    "attention.not_resumed_text": (
-        "{session} was listed to resume {when} and has not replied. Running the claude-relay-resume task in Claude "
-        "Desktop, or replying in the session, uses tokens.",
-        "{session} entrou na lista para retomar {when} e ainda não respondeu. Executar a tarefa claude-relay-resume no "
-        "Claude Desktop, ou responder na sessão, gasta tokens."),
-
-    # Overview: the accounts
-    "overview.accounts": ("Accounts", "Contas"),
-    "overview.no_account": ("No account yet.", "Nenhuma conta ainda."),
-    "overview.usage": ("Usage is measured only by the status line of {command}. Claude Desktop does not report it, so "
-                       "“unknown” does not mean free.",
-                       "O uso só é medido pela linha de status do {command}. O Claude Desktop não informa o uso, então "
-                       "“desconhecido” não quer dizer livre."),
-    "status.blocked": ("Blocked", "Bloqueada"),
-    "status.available": ("Available", "Disponível"),
-    "status.unknown": ("Usage unknown", "Uso desconhecido"),
-    "account.marked": ("Marked blocked", "Marcada como bloqueada"),
-    "account.desktop": ("Claude Desktop is on this account.", "O Claude Desktop está nesta conta."),
-    "account.desktop_was": ("Claude Desktop was on this account when watch last reported.",
-                            "O Claude Desktop estava nesta conta na última notícia do watch."),
-    "account.shell": ("Plain claude in a new terminal uses it too.", "O claude em um terminal novo também usa esta conta."),
-    "account.next_run": ("claude-relay run would start here (its token was not checked).",
-                         "O claude-relay run começaria por esta conta (o token dela não foi conferido)."),
-    "account.no_link": ("Not linked to a claude-relay account.", "Sem vínculo com uma conta do claude-relay."),
-    "account.reason": ("Reason: {reason}.", "Motivo: {reason}."),
-    "account.at_limit": ("at its limit", "no limite"),
-    "account.free": ("Free {when}.", "Liberação {when}."),
-    "account.answered": ("But it answered a session {when}. claude-relay run and watch go by the mark until it ends or is "
-                         "cleared.",
-                         "Mas ela respondeu a uma sessão {when}. O claude-relay run e o watch seguem a marca até ela vencer "
-                         "ou ser removida."),
-    "account.sessions": ("Sessions: {list}.", "Sessões: {list}."),
-    "account.no_session": ("No recent session.", "Nenhuma sessão recente."),
-    "block.limit": ("hit its limit", "atingiu o limite"),
-    "block.usage": ("hit its usage limit", "atingiu o limite de uso"),
-    "block.weekly": ("hit its weekly limit", "atingiu o limite semanal"),
-    "block.five_hour": ("hit its 5-hour limit", "atingiu o limite de 5 horas"),
-    "block.token": ("token rejected", "token recusado"),
-    "block.billing": ("billing problem", "problema de cobrança"),
-    "block.window_5h": ("5h window at {used}%", "janela de 5 horas em {used}%"),
-    "block.window_7d": ("7d window at {used}%", "janela semanal em {used}%"),
-    "window.five_hour": ("5 hours", "5 horas"),
-    "window.seven_day": ("Week", "Semana"),
-    "usage_window.used": ("{used} used", "{used} de uso"),
-    "usage_window.label": ("{window} used", "Uso da janela: {window}"),
-    "usage_window.never": ("not measured", "sem medição"),
-    "usage_window.reset": ("reset {when}, not measured since", "renovada {when}, sem medição desde então"),
-    "usage_window.seen": ("seen {when}", "visto {when}"),
-    "usage_window.seen_shared": ("seen at least {when}", "visto {when} ou antes"),
-    "usage_window.resets": ("resets {when}", "renova {when}"),
-
-    # Overview: stops, machines and sources
-    "overview.stops": ("Sessions stopped by a limit", "Sessões paradas por um limite"),
-    "overview.stale": ({"one": "{n} older stop not shown.", "other": "{n} older stops not shown."},
-                       {"one": "{n} parada mais antiga não aparece aqui.", "other": "{n} paradas mais antigas não aparecem aqui."}),
-    "overview.machines": ("Machines", "Máquinas"),
-    "machine.here": ("Here", "Aqui"),
-    "machine.contact": ("In contact", "Em contato"),
-    "machine.no_contact": ("No contact", "Sem contato"),
-    "machine.never": ("Never reached", "Nunca contatada"),
-    "machine.not_configured": ("Not configured", "Não configurada"),
-    "machine.sessions": ({"one": "{n} recent session", "other": "{n} recent sessions"},
-                         {"zero": "nenhuma sessão recente", "one": "{n} sessão recente", "other": "{n} sessões recentes"}),
-    "machine.reported": ("watch reported {when}", "última notícia do watch {when}"),
-    "overview.sources": ("Where this comes from", "De onde vêm estes dados"),
-    "source.config": ("config", "configuração"),
-    "source.state": ("state", "estado"),
-    "source.resume list": ("resume list", "lista para retomar"),
-    "source.artifacts index": ("artifacts index", "índice de artifacts"),
-    "source.Claude Desktop cards": ("Claude Desktop cards", "cards do Claude Desktop"),
-    "source.transcripts": ("transcripts", "transcrições"),
-    "read.ok": ("read", "leitura feita"),
-    "read.missing": ("not there", "não existe"),
-    "read.unreadable": ("could not be read", "falha na leitura"),
-    "overview.changed": ("changed {when}", "mudou {when}"),
-
-    # Lists and their filters
-    "list.search": ("Search", "Buscar"),
+    # Lists: filters and counts
     "list.account": ("Account", "Conta"),
-    "list.machine": ("Machine", "Máquina"),
     "list.state": ("State", "Estado"),
     "list.pinned": ("Pinned only", "Só as fixadas"),
-    "list.all_accounts": ("All", "Todas"),
-    "list.all_machines": ("All", "Todas"),
-    "list.all_states": ("All", "Todos"),
+    "list.all_accounts": ("All accounts", "Todas as contas"),
+    "list.all_machines": ("All machines", "Todas as máquinas"),
+    "list.all_states": ("All", "Todas"),
     "list.all_artifacts": ("All", "Todos"),
     "list.more": ("Show {n} more", "Mostrar mais {n}"),
     "list.no_match": ("Nothing matches these filters.", "Nada corresponde a estes filtros."),
-    "none.session": ("No session to show.", "Nenhuma sessão para mostrar."),
-    "none.artifact": ("No artifact to show.", "Nenhum artifact para mostrar."),
+    "list.destination": ("Destination", "Destino"),
+    "list.show": ("Show", "Mostrar"),
+    "list.closed": ("Include older or archived sessions", "Incluir sessões antigas ou arquivadas"),
+    "list.search_sessions": ("Search by title, project or id", "Buscar por título, projeto ou id"),
+    "list.search_artifacts": ("Search by title or session", "Buscar por título ou sessão"),
+    "list.project": ("Project", "Projeto"),
+    "list.host": ("Machine", "Máquina"),
+    "list.all_projects": ("All projects", "Todos os projetos"),
+    "list.clear": ("Clear the filters", "Limpar filtros"),
+    "list.any_day": ("Show every day, not only {day}", "Ver todos os dias, não só {day}"),
     "count.session": ({"one": "{n} session", "other": "{n} sessions"},
                       {"zero": "Nenhuma sessão", "one": "{n} sessão", "other": "{n} sessões"}),
-    "count.artifact": ({"one": "{n} artifact", "other": "{n} artifacts"},
-                       {"zero": "Nenhum artifact", "one": "{n} artifact", "other": "{n} artifacts"}),
     "count_of.session": ({"one": "{n} session of {total}", "other": "{n} sessions of {total}"},
                          {"zero": "Nenhuma sessão, de um total de {total}", "one": "{n} sessão, de um total de {total}",
                           "other": "{n} sessões, de um total de {total}"}),
-    "count_of.artifact": ({"one": "{n} artifact of {total}", "other": "{n} artifacts of {total}"},
-                          {"zero": "Nenhum artifact, de um total de {total}", "one": "{n} artifact, de um total de {total}",
-                           "other": "{n} artifacts, de um total de {total}"}),
-
-    # One session
-    "session.active": ("active {when}", "última atividade {when}"),
-    "session.starred": ("starred in Claude Desktop", "com estrela no Claude Desktop"),
-    "session.likely": ("(likely)", "(provável)"),
-    "session.pin": ("Pin", "Fixar"),
-    "session.unpin": ("Unpin", "Desafixar"),
-    "session.pin_label": ("Pin {session}", "Fixar {session}"),
-    "session.details": ("Details", "Detalhes"),
-    "fact.state": ("State", "Estado"),
-    "fact.account": ("Account", "Conta"),
-    "fact.active": ("Last activity", "Última atividade"),
-    "fact.transcript": ("Transcript up to", "Transcrição até"),
-    "fact.model": ("Model", "Modelo"),
-    "fact.session": ("Session", "Sessão"),
-    "fact.started_by": ("Started by", "Iniciada por"),
-    "fact.artifacts": ("Artifacts", "Artifacts"),
-    "fact.limit": ("Limit", "Limite"),
-    "fact.limit_value": ("{state}; stopped {time}", "{state}; parou em {time}"),
-    "fact.unknown": ("unknown", "sem registro"),
-    "sessions.archived": ({"one": "{n} archived", "other": "{n} archived"}, {"one": "{n} arquivada", "other": "{n} arquivadas"}),
-    "sessions.older": ({"one": "{n} with no activity in 14 days", "other": "{n} with no activity in 14 days"},
-                       {"one": "{n} sem atividade nos últimos 14 dias", "other": "{n} sem atividade nos últimos 14 dias"}),
-    "sessions.over_cap": ({"one": "{n} over the limit of {cap}", "other": "{n} over the limit of {cap}"},
-                          {"one": "{n} além do limite de {cap}", "other": "{n} além do limite de {cap}"}),
-    "sessions.left_out": ("Not listed: {list}.", "Fora da lista: {list}."),
+    "none.session": ("No session to show.", "Nenhuma sessão para mostrar."),
+    "none.artifact": ("No artifact to show.", "Nenhum artifact para mostrar."),
 
     # Artifacts
     "artifacts.intro": ("claude.ai keeps an artifact in the account that published it. The mark says someone recorded it as "
@@ -4804,73 +4983,45 @@ DASHBOARD_TEXTS = {
                                "This is what was recorded here.",
                                "O claude.ai guarda cada artifact na conta que o publicou e não diz quem tem acesso a ele. "
                                "Isto é o que foi registrado aqui."),
-    "artifact.updated": ("updated {when}", "atualizado {when}"),
-    "artifact.shared": ("Marked shared", "Marcado como compartilhado"),
-    "artifact.not_shared": ("Not marked", "Sem marca"),
-    "artifact.older": ("older or archived session", "sessão antiga ou arquivada"),
-    "artifact.copy": ("Copy link", "Copiar link"),
-    "artifact.copy_label": ("Copy the link of {title}", "Copiar o link de {title}"),
-    "artifact.select": ("Select {title}", "Selecionar {title}"),
-    "list.owner": ("Published by", "Publicado por"),
-    "list.recent": ("Recent sessions only", "Só de sessões recentes"),
-    "list.not_shared": ("Not marked only", "Só os sem marca"),
-    "list.destination": ("Destination", "Destino"),
-    "list.show": ("Show", "Mostrar"),
-    "list.closed": ("Also older or archived sessions", "Também de sessões antigas ou arquivadas"),
-    "access.pending": ("To share", "A compartilhar"),
+    "artifacts.group": ({"one": "{n} published by {account}", "other": "{n} published by {account}"},
+                        {"one": "{n} publicado por {account}", "other": "{n} publicados por {account}"}),
+    "artifacts.left": ({"one": "{n} to share", "other": "{n} to share"}, {"one": "{n} falta", "other": "{n} faltam"}),
+    "artifacts.left_none": ("complete", "completa"),
+    "artifacts.select_all": ({"one": "Select the {n} link of {account}", "other": "Select the {n} links of {account}"},
+                             {"one": "Marcar o link de {account} ({n})", "other": "Marcar os {n} links de {account}"}),
+    "artifacts.select_none": ("Select none", "Desmarcar"),
+    "artifacts.record": ("Record as", "Anotar como"),
+    "artifacts.record_help": ("Share on claude.ai, tick here what you shared, and copy the command that records it.",
+                              "Compartilhe no claude.ai, marque aqui o que entregou e copie o comando que anota."),
+    "artifacts.board": ("Delivered to each account", "Entregues a cada conta"),
+    "artifacts.delivered": ("{done} of {total} delivered", "{done} de {total} entregues"),
+    "artifacts.key_done": ("recorded as delivered", "anotados como entregues"),
+    "artifacts.group_step": ("Sign in to claude.ai as {from} and share with {to}.",
+                             "Entre no claude.ai como {from} e compartilhe com {to}."),
+    "artifacts.selected": ({"one": "{n} selected", "other": "{n} selected"},
+                           {"one": "{n} marcado", "other": "{n} marcados"}),
+    "access.pending": ("To share", "Por entregar"),
     "access.recheck": ("Changed since confirmed", "Mudou após a confirmação"),
-    "access.legacy": ("Marked shared, not with whom", "Compartilhado, sem dizer com quem"),
+    "access.legacy": ("Marked, not with whom", "Marcado, sem dizer para quem"),
     "access.sent": ("Sent", "Enviado"),
     "access.confirmed": ("Confirmed", "Confirmado"),
-    "artifacts.group": ("Published by {account}", "Publicados por {account}"),
-    "artifacts.left": ("{account}: {open} to share, {older} older", "{account}: {open} a compartilhar, {older} de sessões antigas"),
-    "artifacts.left_none": ("{account}: nothing to share", "{account}: nada a compartilhar"),
-    "artifacts.select_all": ("Select all ({n})", "Selecionar todos ({n})"),
-    "artifacts.select_none": ("Select none", "Limpar seleção"),
-    "artifacts.copy_email": ("Copy {account}'s email", "Copiar o e-mail de {account}"),
-    "artifacts.record": ("Record as", "Registrar como"),
-    "artifacts.record_help": ("Share on claude.ai, then select what you shared to get the command that records it.",
-                              "Compartilhe no claude.ai e depois selecione o que compartilhou para receber o comando que "
-                              "registra isso."),
+    "access.shared": ("Marked shared", "Marcado como compartilhado"),
+    "access.not_shared": ("Not marked", "Sem marca"),
 
     # Usage
-    "usage.none": ("There is no token history yet. This command counts the tokens in the transcripts on this machine. It uses "
-                   "no tokens, and the first time can take minutes.",
-                   "Ainda não há histórico de tokens. Este comando conta os tokens das transcrições desta máquina. Ele não "
-                   "gasta tokens, e a primeira vez pode levar minutos."),
-    "usage.none_export": ("There was no token history when this copy was made.",
-                          "Não havia histórico de tokens quando esta cópia foi feita."),
+    "usage.none": ("This command counts the tokens in the transcripts on this machine. It uses no tokens, and the first time "
+                   "can take minutes.",
+                   "Este comando conta os tokens das transcrições desta máquina. Ele não gasta tokens, e a primeira vez pode "
+                   "levar minutos."),
+    "usage.none_export": ("There was none when this copy was made.", "Não havia nenhum quando esta cópia foi feita."),
     "usage.period": ("Period", "Período"),
     "usage.day": ("24 hours", "24 horas"),
     "usage.days": ({"one": "{n} day", "other": "{n} days"}, {"one": "{n} dia", "other": "{n} dias"}),
-    "usage.compare": ("Compare by", "Comparar por"),
-    "usage.read": ("Transcripts read {when}.", "Transcrições lidas {when}."),
-    "usage.empty": ("No request in this period.", "Nenhuma requisição neste período."),
-    "usage.others": ("{n} others", "mais {n}"),
+    "usage.read": ("Transcripts read {when}; what came after is not counted.",
+                   "Transcrições lidas {when}; o que veio depois não entrou na conta."),
+    "usage.others": ({"one": "{n} other", "other": "{n} others"}, {"one": "mais {n}", "other": "mais {n}"}),
     "usage.unknown": ("Unknown", "Sem registro"),
     "usage.unknown_machine": ("Unknown machine", "Máquina desconhecida"),
-    "measure.output": ("Output tokens", "Tokens de saída"),
-    "measure.input": ("Input tokens", "Tokens de entrada"),
-    "measure.cache_read": ("Cache read tokens", "Tokens lidos do cache"),
-    "measure.cache_write": ("Cache write tokens", "Tokens gravados no cache"),
-    "measure.requests": ("Requests", "Requisições"),
-    "group.account": ("Account", "Conta"),
-    "group.project": ("Project", "Projeto"),
-    "group.model": ("Model", "Modelo"),
-    "group.host": ("Machine", "Máquina"),
-    "group.activity": ("Activity", "Atividade"),
-    "group.origin": ("Who asked", "Quem pediu"),
-    "origin.session": ("Sessions", "Sessões"),
-    "origin.subagent": ("Subagents", "Subagentes"),
-    "activity.test": ("Tests and checks", "Testes e verificações"),
-    "activity.edit": ("Editing", "Edição"),
-    "activity.agent": ("Starting agents", "Início de agentes"),
-    "activity.shell": ("Shell", "Shell"),
-    "activity.web": ("Web", "Web"),
-    "activity.mcp": ("Connected tools (MCP)", "Ferramentas conectadas (MCP)"),
-    "activity.read": ("Reading and searching", "Leitura e busca"),
-    "activity.other": ("Other tools", "Outras ferramentas"),
-    "activity.reply": ("Reply only", "Só resposta"),
     "usage.limits": ("What this does not say", "O que estes números não dizem"),
     "usage.unassigned": ({"one": "{n} request with no known account.", "other": "{n} requests with no known account."},
                          {"zero": "Nenhuma requisição sem conta conhecida.", "one": "{n} requisição sem conta conhecida.",
@@ -4886,92 +5037,235 @@ DASHBOARD_TEXTS = {
                        "other": "{n} sessions with subagents that Claude Desktop did not copy to this machine."},
                       {"one": "{n} sessão com subagentes que o Claude Desktop não copiou para esta máquina.",
                        "other": "{n} sessões com subagentes que o Claude Desktop não copiou para esta máquina."}),
+    "usage.before": ("{change} against the {period} before.", "{change} em relação ao período anterior, de {period}."),
+    "usage.no_before": ("The history keeps 14 days, so there is nothing to compare it with.",
+                        "O histórico guarda 14 dias, então não há com o que comparar."),
+    "usage.nothing_before": ("No request in the {period} before.", "Nenhuma requisição no período anterior, de {period}."),
+    "usage.split": ("Split by", "Dividir por"),
+    "usage.measure": ("Measure", "Medida"),
+    "usage.all": ("Everything", "Tudo"),
+    "usage.pick": ("The whole period in each line. Choose a day to see only it.",
+                   "O período todo em cada linha. Escolha um dia para ver só ele."),
+    "usage.at": ("24 hours up to {time}: {value}. Each line shows that day.",
+                 "24 horas até {time}: {value}. Cada linha mostra esse dia."),
+    "usage.block": ("24 hours up to {time}: {value}", "24 horas até {time}: {value}"),
+    "usage.blocks": ("The total of each 24 hours. Use the arrow keys.", "O total a cada 24 horas. Use as setas."),
+    "usage.until": ("24 hours up to", "24 horas até"),
+    "usage.key_median": ("median, {value}", "mediana, {value}"),
+    "usage.key_before": ("out of the period", "fora do período"),
+    "usage.key_scale": ("The same scale in every line.", "Mesma escala em todas as linhas."),
+    "usage.unusual": ("What stood out", "O que saiu do padrão"),
+    "usage.usual": ("No day was much above a common one.", "Nenhum dia passou muito de um dia comum."),
+    "usage.high": ("{day} had {times} times a common day", "{day} teve {times} vezes um dia comum"),
+    "usage.high_sub": ("{value}, and {project} made {share} of it.", "{value}, e {project} fez {share} disso."),
+    "usage.moved_sub": ("{now} in the last 7 days, {before} in the 7 before.",
+                        "{now} nos últimos 7 dias, {before} nos 7 anteriores."),
+    "usage.table": ("See it as a table", "Ver em tabela"),
+    "group.account": ("Account", "Conta"),
+    "group.project": ("Project", "Projeto"),
+    "group.model": ("Model", "Modelo"),
+    "group.host": ("Machine", "Máquina"),
+    "group.activity": ("Activity", "Atividade"),
+    "group.origin": ("Who asked", "Quem pediu"),
+    "measure.output": ("Output tokens", "Tokens de saída"),
+    "measure.input": ("Input tokens", "Tokens de entrada"),
+    "measure.cache_read": ("Cache read tokens", "Tokens lidos do cache"),
+    "measure.cache_write": ("Cache write tokens", "Tokens gravados no cache"),
+    "measure.requests": ("Requests", "Requisições"),
+    "origin.session": ("Sessions", "Sessões"),
+    "origin.subagent": ("Subagents", "Subagentes"),
+    "activity.test": ("Tests and checks", "Testes e verificações"),
+    "activity.edit": ("Editing", "Edição"),
+    "activity.agent": ("Starting agents", "Início de agentes"),
+    "activity.shell": ("Shell", "Shell"),
+    "activity.web": ("Web", "Web"),
+    "activity.mcp": ("Connected tools (MCP)", "Ferramentas conectadas (MCP)"),
+    "activity.read": ("Reading and searching", "Leitura e busca"),
+    "activity.other": ("Other tools", "Outras ferramentas"),
+    "activity.reply": ("Reply only", "Só resposta"),
     "note.account": ("The account is inferred from when each one was signed in to Claude Desktop. A switch while `watch` was "
                      "stopped is noticed late, and what ran in between counts for the previous account.",
-                     "A conta é deduzida de quando cada uma esteve conectada ao Claude Desktop. Uma troca feita com o `watch` "
-                     "parado é percebida mais tarde, e o que rodou nesse intervalo conta para a conta anterior."),
+                     "A conta é deduzida de quando cada uma esteve conectada ao Claude Desktop. Uma troca feita com o "
+                     "`watch` parado é percebida mais tarde, e o que rodou nesse intervalo conta para a conta anterior."),
     "note.terminal": ("Sessions started in a terminal on a host are not measured.",
                       "Sessões iniciadas em um terminal de outra máquina não são medidas."),
-    "note.tokens": ("These are tokens, not a share of any subscription.", "São tokens, não uma parte do limite de uma assinatura."),
+    "note.tokens": ("These are tokens, not a share of any subscription.",
+                    "São tokens, não uma parte do limite de uma assinatura."),
 }
 
 
-DASHBOARD_CSS = r""":root{--bg:#f7f7f5;--card:#fff;--fg:#1d1d1f;--muted:#65656a;--line:#e2e2de;--field:#8b8b86;--code:#f0f0ec;--fill:#257de0;
---ok:#226b41;--ok-bg:#e7f4ec;--warn:#8f4a08;--warn-bg:#fdf0e1;--bad:#a52a2b;--bad-bg:#fdeaea;--info:#1b5fae;--info-bg:#e6f0fc;color-scheme:light}
-@media (prefers-color-scheme:dark){:root{--bg:#161615;--card:#1f1f1e;--fg:#ececea;--muted:#a3a39f;--line:#333331;--field:#767672;
---code:#2a2a28;--fill:#338ced;--ok:#7fd1a0;--ok-bg:#1d3326;--warn:#f0b26b;--warn-bg:#3a2a17;--bad:#f39a9a;--bad-bg:#402020;
---info:#8fc0f7;--info-bg:#1b2d44;color-scheme:dark}}
-*{box-sizing:border-box}
+DASHBOARD_CSS = r""":root{color-scheme:light dark;--bg:light-dark(#f2f4fb,#0c1020);--panel:light-dark(#fff,#141a2e);--ink:light-dark(#10162b,#e8ebf8);
+--muted:light-dark(#545d7a,#9fa8c7);--line:light-dark(#dde2f0,#28304b);--field:light-dark(#8891ad,#616b8e);--well:light-dark(#e6eaf6,#1b2239);
+--hover:light-dark(#ebeffa,#1c243d);--accent:light-dark(#2447c5,#8aa4ff);--on-accent:light-dark(#fff,#0b1436);--tint:light-dark(#c3cef3,#33437c);
+--focus:light-dark(#2447c5,#a9bcff);--ok:light-dark(#1a6b40,#7dd3a0);--warn:light-dark(#8a4a00,#f0b566);--bad:light-dark(#a6282e,#f59a9a);
+--stripe:repeating-linear-gradient(-55deg,light-dark(#b9474a,#c4666a) 0 2px,light-dark(#f6d3d2,#4a2834) 2px 7px);--who:218px}
+*{box-sizing:border-box;min-width:0}
 [hidden]{display:none!important}
-body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif}
-.wrap{max-width:1080px;margin:0 auto;padding:28px 24px 64px}
-header{display:flex;justify-content:space-between;align-items:baseline;gap:4px 24px;flex-wrap:wrap;margin-bottom:16px}
-h1{font-size:24px;letter-spacing:-.01em;margin:0}
-h2{font-size:17px;margin:32px 0 10px}
-h3{font-size:16px;margin:0;overflow-wrap:anywhere}
-p{margin:0}
-.muted{color:var(--muted)}.small{font-size:13px}
-.language{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted)}
-nav{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:20px}
-nav a{display:flex;align-items:center;gap:8px;min-height:44px;padding:0 14px;color:var(--muted);text-decoration:none;font-weight:600;border-bottom:2px solid transparent}
-nav a:hover{color:var(--fg)}
-nav a[aria-current]{color:var(--fg);border-color:var(--fg)}
-:focus-visible{outline:2px solid var(--fill);outline-offset:2px}main:focus{outline:0}
-.count{font-size:13px;font-weight:500;color:var(--muted)}
-.note{border-radius:10px;padding:12px 16px;background:var(--warn-bg);color:var(--warn);margin-bottom:16px}
-.list{list-style:none;margin:0;padding:0;background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
-.list>li{padding:12px 16px;border-top:1px solid var(--line)}
-.list>li:first-child{border-top:0}
-.list>li:has(details){padding-bottom:0}
-.row{display:flex;gap:8px 14px;align-items:center;flex-wrap:wrap}
-.grow{flex:1 1 190px;min-width:0}
-.title{font-weight:600;overflow-wrap:anywhere}
-a.title{color:var(--fg);display:inline-block;padding:11px 0;margin:-11px 0}
-.pill{display:inline-flex;gap:6px;align-items:center;font-size:13px;font-weight:600;border-radius:999px;padding:2px 10px;white-space:nowrap;background:var(--code);color:var(--muted)}
-.pill.ok{color:var(--ok);background:var(--ok-bg)}.pill.warn{color:var(--warn);background:var(--warn-bg)}
-.pill.bad{color:var(--bad);background:var(--bad-bg)}.pill.info{color:var(--info);background:var(--info-bg)}
-.accounts{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:12px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}
-.card .row{justify-content:space-between}
-.roles{margin:6px 0 0;font-size:13px}
-.window{margin-top:12px}
-.window .row{font-size:13px;flex-wrap:nowrap}
-.track{height:6px;border-radius:3px;background:var(--code);margin:5px 0 3px;overflow:hidden}
-.bar{height:100%;border-radius:3px;background:var(--fill)}
-button,select,input{font:inherit;color:var(--fg);min-height:44px;border-radius:8px;border:1px solid var(--field);background:var(--card);padding:0 12px;max-width:100%}
-button{cursor:pointer;font-weight:600}
-button:hover{background:var(--code)}
-button.star{width:44px;padding:0;border-color:transparent;background:transparent;font-size:18px;color:var(--muted)}
-button.star[aria-pressed=true]{color:var(--fg)}
-.tools{display:flex;gap:8px 12px;flex-wrap:wrap;align-items:end;margin-bottom:12px}
-.tools label{display:grid;gap:2px;font-size:13px;color:var(--muted);min-width:0}
-.tools label.search{flex:1 1 220px}
-.tools label.check{display:flex;align-items:center;gap:8px;min-height:44px;font-size:15px;color:var(--fg)}
-.tools input[type=checkbox]{width:20px;height:20px;min-height:0;accent-color:var(--fill)}
-.cmd{display:flex;gap:8px;align-items:center;margin-top:8px;min-width:0}
-code{font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);border-radius:6px;padding:4px 8px;overflow-wrap:anywhere;user-select:all}
-details>summary{cursor:pointer;min-height:44px;display:flex;align-items:center;color:var(--muted);font-size:13px;width:max-content;max-width:100%}
-details>summary::before{content:"▸";margin-right:6px}
-details[open]>summary::before{content:"▾"}
-dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 16px;margin:0 0 8px;font-size:13px}
-dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
-.more{margin-top:12px}.intro{margin-bottom:12px}
-.empty{padding:20px 16px;color:var(--muted)}
-.groups{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,440px),1fr));gap:12px}
-.tiles{display:flex;flex-wrap:wrap;gap:12px 32px;margin:16px 0 20px;font-size:13px}.tiles dd{font-size:22px;font-weight:600;color:var(--fg)}
-table{width:100%;border-collapse:collapse}caption{text-align:left;font-weight:600;padding-bottom:6px}
-th{text-align:left;font-weight:400;padding:5px 12px 5px 0;width:100%;overflow-wrap:anywhere}
-td{text-align:right;white-space:nowrap;vertical-align:bottom;padding:5px 0;font-variant-numeric:tabular-nums}
-.notes{margin:0;padding-left:20px}
-.group{font-size:13px;font-weight:600;color:var(--muted);background:var(--bg)}
-.pick{display:flex;align-items:center;justify-content:center;width:44px;height:44px;margin-left:-12px}
-.pick input{width:20px;height:20px;min-height:0;accent-color:var(--fill)}
-.batch{margin-bottom:12px}.batch .tools{margin-bottom:8px}
-.cmd code{max-height:8.5em;overflow:auto}
-footer{color:var(--muted);font-size:13px;margin-top:32px;border-top:1px solid var(--line);padding-top:12px}
-.toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 16px;border-radius:8px}
-@media (max-width:560px){.wrap{padding:20px 14px 48px}nav a{padding:0 8px}nav{gap:0}.tools label{flex:1 1 130px}.tools select{width:100%}}
-@media (max-width:480px){nav{justify-content:space-between}nav a{font-size:14px;padding:0 6px}nav .count{display:none}}"""
+html{scroll-padding:76px 0 90px;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+h1,h2,h3,p,ul,dl,dd{margin:0;padding:0}ul{list-style:none}h1,h2,h3{text-wrap:balance}
+h2{font-size:18px;letter-spacing:-.01em;margin-bottom:8px}h3{font-size:15px;line-height:1.4}
+a{color:inherit;text-decoration-color:color-mix(in srgb,currentColor 35%,transparent);text-underline-offset:3px;text-decoration-thickness:1px}
+a:hover{text-decoration-color:currentColor}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:6px}main:focus{outline:0}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.icon{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.sub{font-size:13px;color:var(--muted)}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.calm{color:var(--muted)}.now{color:var(--accent)}
+.count{font-size:13px;font-weight:600;color:var(--muted);font-variant-numeric:tabular-nums}
+.name{font-weight:600;text-decoration:none;overflow-wrap:anywhere}a.name:hover{text-decoration:underline}
+.narrow{display:none}
+/* Controls */
+button,select,input{font:inherit;color:inherit}button{cursor:pointer;touch-action:manipulation}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:36px;padding:0 12px;border:1px solid var(--field);border-radius:8px;
+background:var(--panel);font-size:14px;font-weight:600;white-space:nowrap;transition:background .15s}
+.btn .icon{width:16px;height:16px}.btn:hover{background:var(--hover)}.btn:active{transform:translateY(1px)}
+.btn.main{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}.btn.main:hover{background:color-mix(in srgb,var(--accent) 88%,var(--ink))}
+.btn.ghost{border-color:transparent;background:transparent;color:var(--muted)}.btn.ghost:hover{background:var(--hover);color:var(--ink)}
+.btn.more{margin-top:18px;width:100%}
+select,input[type=search]{min-height:40px;border:1px solid var(--field);border-radius:8px;background:var(--panel);padding:0 12px;max-width:100%}
+select{appearance:none;padding-right:32px;background-repeat:no-repeat;background-size:12px 6px;background-position:calc(100% - 12px) 55%;
+background-image:conic-gradient(from -45deg at 50% 100%,var(--muted) 90deg,transparent 0)}
+input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:var(--accent)}input::placeholder{color:var(--muted);opacity:1}
+code{font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
+.cmd{display:flex;gap:8px;align-items:center;margin-top:10px}.cmd code{background:var(--well);border-radius:8px;padding:7px 10px;user-select:all}
+.badge{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600}.badge .icon{width:16px;height:16px}.badge.calm{font-weight:500}
+.seg{display:inline-flex;gap:2px;padding:3px;background:var(--well);border-radius:10px;max-width:100%;overflow-x:auto;scrollbar-width:none}
+.seg button{flex:none;display:inline-flex;align-items:center;gap:6px;border:0;background:transparent;border-radius:7px;min-height:34px;padding:0 12px;font-size:14px;
+font-weight:500;color:var(--muted);white-space:nowrap}
+.seg button:hover{color:var(--ink)}.seg button:focus-visible{outline-offset:-2px}
+.seg [aria-pressed=true]{background:var(--panel);color:var(--ink);font-weight:600;box-shadow:0 1px 2px rgb(0 0 0/.12)}
+.tools{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:14px}.board+.tools{margin-top:28px}.tools select{font-size:14px}.tools+.sub{margin-top:12px}
+.search{position:relative;flex:1 1 260px}.search .icon{position:absolute;left:12px;top:50%;margin-top:-9px;color:var(--muted)}.search input{width:100%;padding-left:38px}
+.check{display:flex;align-items:center;gap:8px;min-height:40px;font-size:14px}
+.toast{position:fixed;z-index:20;bottom:24px;left:50%;transform:translate(-50%,12px);opacity:0;pointer-events:none;background:var(--ink);color:var(--bg);
+padding:10px 16px;border-radius:10px;font-size:14px;font-weight:600;box-shadow:0 8px 24px rgb(0 0 0/.25);transition:.2s cubic-bezier(.2,.8,.2,1)}
+.toast.on{opacity:1;transform:translate(-50%,0)}
+/* The band: where you are, and the sentence */
+.wrap,main,footer{max-width:1240px;margin:0 auto;padding:0 28px}
+header{--muted:#d6defc;--focus:#fff;background:light-dark(#1c3aa9,#141f52);color:#f3f5ff}
+.top{display:flex;align-items:center;gap:24px;min-height:60px}.brand{display:flex;gap:8px;align-items:center;font-weight:700}
+nav{display:flex;gap:4px;height:60px}
+nav a{display:flex;align-items:center;padding:0 12px;text-decoration:none;font-size:14px;font-weight:600;color:#c5d0fa}
+nav a:hover{color:#fff}nav a[aria-current]{color:#fff;box-shadow:inset 0 -3px 0 #fff}nav a:focus-visible{outline-offset:-3px}
+.right{margin-left:auto;display:flex;align-items:center}.stamp{font-size:13px;color:#d6defc;margin-right:4px}
+header .btn.ghost,header select{field-sizing:content;color:#d6defc;background-color:transparent;border-color:transparent;font-size:13px}
+header .btn.ghost:hover,header select:hover{background-color:rgb(255 255 255/.12);color:#fff}header option{color:#111;background:#fff}
+.note{margin-top:8px;padding:8px 14px;border-radius:8px;background:rgb(0 0 0/.22);font-size:14px;overflow-wrap:anywhere}
+.say{display:flex;align-items:center;justify-content:space-between;gap:16px 32px;flex-wrap:wrap;padding:22px 0 84px}.say>div{flex:1 1 420px}
+.say h1{font-size:32px;font-weight:450;letter-spacing:-.022em;line-height:1.2;overflow-wrap:anywhere}.say b{font-weight:750}
+.say p{margin-top:6px;font-size:15px;color:#d6defc}.say .btn{background:#fff;border-color:#fff;color:#1c3aa9}
+main{padding-bottom:56px}main>:first-child:not(.board,.drawn){padding-top:28px}footer{padding-bottom:28px;font-size:13px;color:var(--muted)}
+.board{position:relative;margin-top:-56px;background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:0 10px 30px rgb(16 22 43/.08)}
+.legend{display:flex;align-items:center;gap:4px 22px;flex-wrap:wrap;font-size:13px;color:var(--muted)}.legend>span{display:inline-flex;align-items:center;gap:8px}
+.key{display:inline-grid;width:20px;height:12px;border-radius:3px;position:static!important;transform:none!important}.key:not([class*=" "]),.key[class="key "]{display:none}
+.key.stopmark{width:18px;min-width:18px;height:18px}.key.zero{width:3px;height:16px}.key.dash{height:0;border-top:1.5px dashed var(--muted);border-radius:0}
+.held{background:var(--accent)}.soft{background:var(--tint)}.off{background:var(--stripe)}
+/* Timeline */
+.lanes{--row:64px;padding:14px 24px 16px 0}.lanes .legend{padding:12px 0 0 20px;border-top:1px solid var(--line)}
+.axis{position:relative;height:34px;margin-left:var(--who)}.axis span{position:absolute;padding-left:5px;font-size:12px;color:var(--muted);white-space:nowrap}
+.axis span:nth-child(even){display:none}
+.axis b{position:absolute;top:-1px;transform:translateX(-50%);background:var(--ink);color:var(--bg);font-size:12px;border-radius:99px;padding:1px 10px;white-space:nowrap;z-index:3}
+.lanes .rows{position:relative}.lane{display:grid;grid-template-columns:var(--who) minmax(0,1fr);height:var(--row);border-top:1px solid var(--line)}
+.who{display:flex;align-items:center;gap:10px;padding-left:20px}.who>span{display:flex;flex-direction:column;line-height:1.3}.who b{overflow:hidden;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
+.who span span{font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.track{position:relative}.track>*{position:absolute}.day{top:0;bottom:0;border-left:1px solid var(--line)}
+.track .held{top:24px;height:16px;border-radius:4px}.track .off{top:20px;height:24px;border-radius:0 5px 5px 0}
+.back{top:21px;margin-left:8px;font-size:13px;background:var(--panel);border-radius:4px;padding:1px 6px;white-space:nowrap}.back.late{margin:0 8px 0 0}
+.stopmark{top:21px;min-width:22px;height:22px;transform:translateX(-50%);border-radius:7px;background:var(--panel);box-shadow:0 0 0 2px var(--bad);color:var(--bad);
+font-size:12px;font-weight:700;display:grid;place-items:center;z-index:2}
+.zero{top:20px;height:24px;width:3px;border-radius:3px;background:var(--ok)}
+.pass{position:absolute;left:calc(var(--who) + (100% - var(--who))*var(--x));top:calc(var(--row)*(var(--row-from) + .5));height:calc(var(--row)*var(--rows));
+border-left:3px solid var(--accent);transform:translateX(-1.5px)}
+.nowline{position:absolute;left:calc(var(--who) + (100% - var(--who))*.5);top:-14px;bottom:0;border-left:2px solid var(--ink)}
+.two{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:48px;margin-top:40px}.side{display:grid;gap:32px;align-content:start}
+.wait>li{display:grid;grid-template-columns:20px minmax(0,1fr);gap:14px;padding:16px 0;border-top:1px solid var(--line)}.wait h3{font-size:16px}
+.wait ul{margin-top:10px}.wait ul li{display:flex;align-items:center;gap:12px;min-height:52px;padding:5px 0;border-top:1px solid var(--line)}
+.wait ul li>div{flex:1;display:flex;flex-direction:column}.wait ul .btn{flex:none}.wait .name{font-size:14.5px;align-self:flex-start;padding:2px 0}.wait .btn.more{margin-top:4px}
+.jump{display:inline-block;padding:4px 0}
+.clock{display:flex;flex-direction:column;font-size:14px;line-height:1.35;font-variant-numeric:tabular-nums}.clock b{font-weight:600;white-space:nowrap}
+.clock span{font-size:12.5px;color:var(--muted);white-space:nowrap}
+.events>li{display:grid;grid-template-columns:68px 20px minmax(0,1fr);gap:12px;padding:11px 0;border-top:1px solid var(--line)}
+.empty{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:22px 18px;margin-top:20px;background:var(--panel);border:1px solid var(--line);border-radius:12px}
+.wait+.empty,h2+.empty{margin-top:0}
+.fold{margin-top:32px;border-top:1px solid var(--line);padding-top:8px}.fold+.fold{margin-top:10px}
+summary{cursor:pointer;display:inline-flex;align-items:center;gap:6px;min-height:36px;color:var(--muted);font-size:14px;list-style:none;border-radius:6px}
+summary::-webkit-details-marker{display:none}summary:hover{color:var(--ink)}summary .icon{width:16px;height:16px;transition:transform .18s}details[open]>summary .icon{transform:rotate(90deg)}
+.facts{display:grid;align-items:baseline;grid-template-columns:max-content minmax(0,1fr);gap:6px 20px;font-size:14px;overflow-wrap:anywhere}.facts dt{color:var(--muted)}.fold>.facts,.fold>.sub{padding:6px 0 0 22px}
+.accounts{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,420px),1fr));gap:26px 48px;padding:16px 0 8px 22px}.accounts h3{margin-bottom:6px}.accounts .btn{min-height:28px}
+/* Sessions */
+.days{padding:16px 20px 12px}.days h2,.give h2{font-size:15px;margin:0}.days .legend{padding-top:4px}
+.strip{display:flex;height:148px;margin-top:4px}.strip button{flex:1;display:flex;flex-direction:column;border:0;background:none;padding:0;border-radius:8px}
+.strip button:enabled:hover{background:var(--hover)}.strip button:disabled{cursor:default}
+.strip [aria-pressed=true]{background:var(--hover);box-shadow:inset 0 0 0 2px var(--accent)}.strip [aria-pressed=true] .tick{color:var(--ink);font-weight:700}
+.bin{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:2px}.bin i{width:calc(100% - 6px);max-width:34px;min-height:3px}
+.bin i:nth-child(2){border-radius:4px 4px 0 0}.n{font-size:12.5px;font-weight:600;font-variant-numeric:tabular-nums}
+.tick{display:flex;justify-content:center;gap:4px;height:26px;padding-top:6px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.group{margin-top:26px}.group h2{display:flex;align-items:center;gap:8px;font-size:15px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}.panel>li+li{border-top:1px solid var(--line)}
+.session{position:relative;display:grid;grid-template-columns:92px minmax(0,1fr) 170px 178px 44px 34px;align-items:center;min-height:56px;transition:background .12s}
+.session:hover{background:var(--hover)}.session .clock{padding-left:18px}.session>.wide{font-size:14px;padding-right:12px;overflow-wrap:anywhere}
+.hit{border:0;background:none;text-align:left;padding:7px 12px 7px 0;display:flex;flex-direction:column}.hit::after{content:"";position:absolute;inset:0}
+.hit:focus-visible{outline:0}.hit:focus-visible::after{outline:2px solid var(--focus);outline-offset:-3px;border-radius:8px}.hit .name{line-height:1.35}
+.chevron{color:var(--muted);transition:transform .18s;width:16px;height:16px}.open .chevron{transform:rotate(180deg)}
+.star{position:relative;z-index:1;width:44px;height:44px;border:0;background:none;display:grid;place-items:center;color:var(--muted)}.star:hover{color:var(--ink)}
+.star[aria-pressed=true]{color:var(--accent)}.star[aria-pressed=true] .icon{fill:currentColor}
+.about{padding:4px 18px 18px 92px;display:flex;gap:16px 32px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap}.about .facts{flex:1 1 300px}
+/* Artifacts */
+.give{padding:16px 0 14px}.give h2{padding:0 20px 8px}.give .legend{padding:12px 0 0 20px;border-top:1px solid var(--line)}
+.destination{display:grid;grid-template-columns:var(--who) minmax(0,1fr);align-items:center;width:100%;min-height:52px;padding:0 24px 0 0;border:0;border-top:1px solid var(--line);
+background:none;text-align:left}
+.destination:hover{background:var(--hover)}.destination:focus-visible{outline-offset:-3px}
+.destination[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 9%,var(--panel));box-shadow:inset 4px 0 0 var(--accent)}
+.delivered{display:grid;grid-template-columns:minmax(0,1fr) 150px;align-items:center;gap:12px;font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+.rail{display:flex;gap:2px}.rail i{height:16px}.rail .held{border-radius:4px 0 0 4px}.rail .soft{border-radius:0 4px 4px 0}
+.batch{--pick:52px;margin-top:20px}.batch.still{--pick:16px}.batch-head{display:grid;grid-template-columns:var(--pick) minmax(0,1fr) auto;align-items:center;min-height:56px;padding:12px 10px 12px 0;background:var(--hover)}
+.batch h2{font-size:15px;margin:0}.batch li{display:grid;grid-template-columns:var(--pick) 70px minmax(0,1fr) auto auto;align-items:center;gap:0 8px;border-top:1px solid var(--line);
+min-height:58px;padding:6px 10px 6px 0}
+.batch li:has(:checked){background:color-mix(in srgb,var(--accent) 9%,var(--panel))}.pick{display:grid;place-items:center;height:44px}
+.batch .name{display:inline-block;padding:2px 0}.batch .name .icon{width:14px;height:14px;margin:0 0 -2px 5px;color:var(--muted)}.batch>.btn.more{margin:6px 12px 10px;width:calc(100% - 24px)}
+.dock{position:sticky;bottom:16px;z-index:8;margin-top:20px}
+.dock>div{display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap;background:var(--panel);border:1px solid var(--field);border-radius:12px;padding:12px 16px;
+box-shadow:0 12px 36px rgb(0 0 0/.2);width:max-content;max-width:100%;margin:0 auto}
+.dock label{font-size:14px;color:var(--muted)}.dock select{color:var(--ink)}
+/* Usage */
+.parts{padding:14px 24px 12px 0}.parts .tools{margin:0;padding-left:20px}.parts .tools label{margin-left:auto}.read{padding:12px 0 10px 20px;font-size:14px;color:var(--muted)}.read b{color:var(--ink)}
+.part{display:grid;grid-template-columns:var(--who) minmax(0,1fr);border-top:1px solid var(--line)}.part .who b{line-height:1.25}
+.blocks{position:relative;display:flex}.block,.ticks span{flex:1;display:flex;align-items:flex-end;justify-content:center;border:0;padding:0;background:none;border-radius:4px 4px 0 0}
+.block i{width:calc(100% - 6px);max-width:30px;background:var(--accent);border-radius:4px 4px 0 0}.block.before i{background:var(--tint)}.block.at{background:var(--well)}
+.block:focus-visible{outline-offset:-2px}.median{position:absolute;left:0;right:0;border-top:1.5px dashed var(--muted);pointer-events:none}
+.ticks,.ticks .blocks{height:28px}.ticks span{font-size:12px;color:var(--muted);align-items:center;white-space:nowrap}
+.foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px;border-top:1px solid var(--line);padding:12px 0 0 20px}.foot .btn{margin:0;width:auto}
+.found li{padding:11px 0;border-top:1px solid var(--line)}.found.sub{font-size:14px}
+.scroll{overflow-x:auto}.scroll table{border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+.scroll :is(th,td){padding:7px 12px;text-align:right;white-space:nowrap;border-top:1px solid var(--line);font-weight:400}
+.scroll th:first-child{text-align:left;font-weight:600;position:sticky;left:0;background:var(--bg)}.scroll thead th{color:var(--muted);border:0}
+@media (max-width:760px){
+:root{--who:0px}.wrap,main,footer{padding-inline:14px}.narrow{display:inline}.wide{display:none!important}
+.btn,select,input[type=search],summary{min-height:44px}.seg button{min-height:40px}select,input[type=search],.tools select{font-size:16px}
+.top{flex-wrap:wrap;gap:0 8px;padding-top:8px}.brand{min-height:44px}.right .btn span,.stamp{display:none}
+nav{order:3;width:100%;height:46px;justify-content:space-between}nav a{padding:0 2px;font-size:13.5px}
+.say{padding:18px 0 76px}.say h1{font-size:25px}.say>div{flex-basis:100%}
+.lanes{--row:80px;padding:12px 12px 14px}.lanes .legend{padding-left:0}.lane{position:relative;display:block}
+.lane .who{position:absolute;top:4px;left:0;max-width:100%;padding:2px 6px 2px 0;z-index:3;background:var(--panel)}.who .icon{width:16px;height:16px}
+.lane .who>span{flex-direction:row;gap:0 8px;align-items:baseline}.lane .who b{-webkit-line-clamp:1}.lane .who span span{flex:none}
+.track{height:100%}.track>:not(.day){margin-top:20px}.day{top:38px}.pass{margin-top:20px}
+.axis span{display:none}.axis span:nth-child(6n+1){display:block}.track>.back{display:none}
+.two{grid-template-columns:minmax(0,1fr);gap:32px}.wait ul .btn span,.batch :is(li,.batch-head) .btn span{display:none}.accounts,.fold>.facts,.fold>.sub{padding-left:0}
+.facts{gap:4px 14px}.tools>label:has(select){flex:1 1 45%}.tools label select{width:100%}
+.days{padding:14px 0 10px}.days :is(h2,.legend){padding-inline:14px}.bin i{width:16px}.tick{font-size:10.5px}.n{font-size:11px}
+.session{grid-template-columns:78px minmax(0,1fr) 44px 28px;padding:6px 0}.session .clock{padding:8px 0 0 12px;grid-row:1/3;align-self:start}
+.hit{grid-column:2;grid-row:1;padding-bottom:0}.session .badge{grid-column:2/5;grid-row:2;padding:1px 0 4px}.star{grid-column:3;grid-row:1}.chevron{grid-column:4;grid-row:1}
+.about{padding-left:14px}
+.give{padding:14px 0 12px}.give h2{padding-inline:14px}.give .legend{padding-left:14px}.destination{display:block;padding:8px 14px 12px}.destination .who{padding:0}
+.destination .who>span,.part .who>span{flex-direction:row;gap:8px;align-items:baseline}.delivered{margin-top:4px}
+.batch{--pick:44px}.batch li{grid-template-columns:var(--pick) 66px minmax(0,1fr) auto}.clock{font-size:13.5px}
+.batch li .badge{grid-column:3/5;grid-row:2}.batch li .btn{grid-column:4;grid-row:1}.dock{bottom:8px}.dock>div{width:100%}.dock .main{flex:1}
+.parts{padding:12px}.parts .tools,.read,.foot{padding-left:0}.parts .tools label{margin:0;flex:1 1 100%;order:3}.parts .seg{flex:1 1 100%}.parts .seg:last-child button{flex:1;justify-content:center}
+.part{display:block;height:auto!important;padding-top:8px}.part .who{padding:0}.part .who>span{justify-content:space-between;width:100%}
+.block i{width:calc(100% - 3px)}.part:not(.ticks) .blocks{align-items:flex-end;min-height:20px;margin-top:4px}.whole .blocks{min-height:112px!important}.whole .block{align-self:stretch}
+.ticks span{font-size:10.5px}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+"""
 
 DASHBOARD_JS = r""""use strict";
 const D = JSON.parse(document.getElementById("data").textContent);
@@ -4983,13 +5277,14 @@ function h(tag, props, ...kids) {
   for (const [k, v] of Object.entries(props || {})) {
     if (v === null || v === undefined || v === false) continue;
     if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
-    else if (k === "width") el.style.width = v;
+    else if (k === "css") for (const [name, value] of Object.entries(v)) el.style.setProperty(name, value);
     else if (k in el && k !== "list") el[k] = v;
     else el.setAttribute(k, v === true ? "" : v);
   }
   el.append(...kids.flat(9).filter(k => k !== null && k !== undefined && k !== false));
   return el;
 }
+const strong = v => h("b", {}, v);
 
 /* What this browser remembers: pins, filters and the language. The page works without it. */
 const KEY = "claude-relay-dashboard" + (D.export ? "-export" : "");
@@ -5010,10 +5305,14 @@ function remember() {
 let lang, format;
 function speak(language) {
   lang = language;
+  const date = options => new Intl.DateTimeFormat(lang, options);
   format = {
-    number: new Intl.NumberFormat(lang), compact: new Intl.NumberFormat(lang, {notation: "compact", maximumFractionDigits: 1}),
+    number: new Intl.NumberFormat(lang),
+      compact: new Intl.NumberFormat(lang, {notation: "compact", maximumFractionDigits: 1}),
     percent: new Intl.NumberFormat(lang, {style: "percent"}), plural: new Intl.PluralRules(lang),
-    list: new Intl.ListFormat(lang, {type: "unit"}), time: new Intl.DateTimeFormat(lang, {dateStyle: "medium", timeStyle: "short"}),
+    change: new Intl.NumberFormat(lang, {style: "percent", signDisplay: "exceptZero"}),
+    list: new Intl.ListFormat(lang, {type: "unit"}), time: date({dateStyle: "medium", timeStyle: "short"}),
+    hour: date({hour: "numeric", minute: "2-digit"}), weekday: date({weekday: "short"}), day: date({day: "numeric"}),
     relative: new Intl.RelativeTimeFormat(lang, {numeric: "always"}),
   };
 }
@@ -5022,21 +5321,27 @@ const browsers = () => navigator.languages.map(l => LANGUAGES.find(x => tongue(x
 speak(chosen || (LANGUAGES.includes(SETTING) ? SETTING : browsers() || LANGUAGES[0]));
 
 /* The only way to a text: t("key", {name: value}) finds it in DASHBOARD_TEXTS and puts the values in. A number is written
-   as the language does, and `n` also picks the plural. A value made with h() makes the result a list, for h() too. Write
-   the key whole, or ending in one value, as in t(`view.${id}`): the tests read the keys from this script. */
-function t(key, values = {}) {
+   as the language does, and `n` also picks the plural. A value made with h() makes the result a list, for h() too, and
+   so does `show`, which wraps the numbers. Write the key whole, or ending in one value, as in t(`view.${id}`): the tests
+   read the keys from this script. */
+function t(key, values = {}, show = v => v) {
   let text = TEXTS[key] ? TEXTS[key][LANGUAGES.indexOf(lang)] : key;
   if (typeof text === "object") text = (values.n === 0 && text.zero) || text[format.plural.select(values.n)] || text.other;
   const parts = text.split(/\{(\w+)\}/).map((part, i) => {
     const v = i % 2 ? values[part] : part;
-    return typeof v === "number" ? format.number.format(v) : v;
+    return typeof v === "number" ? show(format.number.format(v)) : v;
   });
   return parts.every(p => typeof p === "string") ? parts.join("") : parts;
 }
 /* A sentence written in Python comes as its key and values, or as it is when it is not in the table. */
 const said = x => x && x.key ? t(x.key, x.values) : x;
+/* A name between `backquotes` is code. */
+const coded = text => text.split("`").map((part, i) => i % 2 ? h("code", {}, part) : part);
 
-/* Times: the data is in UTC, the page shows this browser's zone. */
+/* Times: the data is in UTC, the page shows this browser's zone. A place on a board is measured from when the page was
+   written (NOW); "in 3 days" is measured from the reader's clock, and age() keeps it right. */
+const HOUR = 3600000, DAY = 24 * HOUR, WEEK = 7 * DAY;
+const NOW = Date.parse(D.generated_at);
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const full = iso => iso ? format.time.format(new Date(iso)) : t("fact.unknown");
 function relative(iso) {
@@ -5048,29 +5353,59 @@ function relative(iso) {
   return format.relative.format(sign * Math.round(m / 1440), "day");
 }
 const when = iso => iso ? h("time", {dateTime: iso, title: full(iso)}, relative(iso)) : t("time.unknown");
+const hour = time => format.hour.format(new Date(time));
+const dayNumber = time => format.day.format(new Date(time));
+const weekday = time => format.weekday.format(new Date(time)).replace(".", "");
+const day = time => `${weekday(time)} ${dayNumber(time)}`;
+const at = time => Math.abs(new Date(time) - NOW) < 2 * WEEK ? `${day(time)}, ${hour(time)}` : full(time);
+const midnight = (time, days = 0) => new Date(time).setHours(24 * days, 0, 0, 0);
+const clock = (iso, withDay = true) => h("div", {className: "clock"}, iso ?
+  [h("b", {}, hour(iso)), withDay ? h("span", {}, day(iso)) : null] : h("span", {}, t("fact.unknown")));
 
-const toast = h("div", {className: "toast", role: "status", hidden: true});
+/* The drawings: one path each, 24 by 24. */
+const ICONS = {
+  check: "M4.5 12.5l5 5 10-11", stop: "M12 3.5a8.5 8.5 0 100 17 8.5 8.5 0 000-17zM6.2 6.2l11.6 11.6",
+  play: "M8 5.5v13l10.5-6.5z", pause: "M9 6v12M15 6v12", redo: "M19.5 12a7.5 7.5 0 11-2.2-5.3M19.5 4v4.5H15",
+  ask: "M12 3.5a8.5 8.5 0 100 17 8.5 8.5 0 000-17zM9.6 9.6a2.4 2.4 0 113.6 2.1c-.8.5-1.2 1-1.2 1.9M12 16.6v.1",
+  alert: "M12 4l9 16H3zM12 10v4.5M12 17.2v.1", copy: "M9 9h10.5v10.5H9zM15 9V4.5H4.5V15H9",
+  star: "M12 3.8l2.5 5.2 5.7.7-4.2 3.9 1.1 5.6-5.1-2.8-5.1 2.8L8 13.6 3.8 9.7l5.7-.7z",
+  search: "M10.5 4a6.5 6.5 0 100 13 6.5 6.5 0 000-13zM15.3 15.3L20 20", page: "M6 3.5h8l4 4v13H6zM14 3.5v4h4",
+  out: "M14 4.5h5.5V10M19.5 4.5L11 13M18 14v5.5H4.5V6H10", down: "M6 9.5l6 6 6-6", right: "M9.5 6l6 6-6 6",
+  arrow: "M4.5 12h15M13.5 6l6 6-6 6", relay: "M3 8h7.5l3 8H21M3 16h4.5M16.5 8H21",
+};
+function icon(name, look = "") {
+  const [svg, path] = ["svg", "path"].map(tag => document.createElementNS("http://www.w3.org/2000/svg", tag));
+  for (const [k, v] of [["viewBox", "0 0 24 24"], ["aria-hidden", "true"], ["class", `icon ${look}`]]) svg.setAttribute(k, v);
+  path.setAttribute("d", ICONS[name]);
+  svg.append(path);
+  return svg;
+}
+
+const toast = h("div", {className: "toast", role: "status"});
 let toastTimer;
 function say(text) {
   toast.textContent = text;
-  toast.hidden = false;
+  toast.classList.add("on");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { toast.hidden = true; }, 2500);
+  toastTimer = setTimeout(() => toast.classList.remove("on"), 2500);
 }
-function copy(text) {
+function copy(text, done) {
   const failed = () => say(t("copy.failed"));
   if (!navigator.clipboard) return failed();
-  navigator.clipboard.writeText(text).then(() => say(t("copy.done")), failed);
+  navigator.clipboard.writeText(text).then(() => say(done), failed);
 }
+/* A copy that leaves this machine has nothing to copy: no command, link, email or title. */
+const copyButton = (text, label, done, look = "") => D.export || !text ? null :
+  h("button", {type: "button", className: `btn ${look}`, title: text, "aria-label": `${label}: ${text}`,
+    onclick: () => copy(text, done)}, icon("copy"), h("span", {}, label));
+const copyCommand = (text, label = t("copy.command"), look = "") => copyButton(text, label, t("copy.command_done"), look);
+const copyEmail = (a, label, look = "") => copyButton(a && a.email, label, t("copy.email_done"), look);
+const emailOf = a => a && copyEmail(a, t("copy.email_of", {account: accountName(a.name)}));
+const copyTitle = (s, look = "") => copyButton(s.title, t("copy.title"), t("copy.title_done"), look);
 const command = text => D.export ? null :
-  h("div", {className: "cmd"}, h("code", {}, text), h("button", {onclick: () => copy(text), "aria-label": t("copy.label", {text})}, t("copy.button")));
-const pill = (kind, icon, text) =>
-  h("span", {className: `pill ${kind}`}, h("span", {"aria-hidden": "true"}, icon), text);
-
-/* How each state looks; its text is t(`state.${state}`), and so on. */
-const STATES = {blocked: ["bad", "✕"], resuming: ["info", "↻"], running: ["ok", "▶"], paused: ["", "‖"], unknown: ["", "?"]};
-const HANDOFF = {waiting: ["warn", "…"], scheduled: ["info", "↻"], resumed: ["ok", "✓"]};
-const STATUS = {blocked: ["bad", "✕"], available: ["ok", "✓"], unknown: ["", "?"]};
+  h("div", {className: "cmd"}, h("code", {}, text), copyCommand(text, t("copy.button")));
+const badge = (name, look, text) => h("span", {className: `badge ${look}`}, icon(name), h("span", {}, text));
+const quote = s => /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'"'"'`)}'`;
 
 /* Names. The data, the filters and the commands keep the stored name; these are how the page shows one. The aliases are
    the export's, where every project, host and artifact has one. */
@@ -5079,399 +5414,729 @@ function alias(name) {
   return m ? t(`alias.${m[1]}`, {n: m[2]}) : name;
 }
 function accountName(name) {
+  if (!name) return t("account.none");
   const m = /^unlinked (.+)$/.exec(name);  // the name of a claude-relay account has no space
   return m ? t("account.unlinked", {id: m[1]}) : name;
 }
-const accountOf = s => s.account ? accountName(s.account) : t("account.none");
 const hostName = n => n === "local" ? t("machine.local") : alias(n);
 const titleOf = a => a.title === "untitled" ? t("artifact.untitled") : alias(a.title);
 const byId = new Map(D.sessions.map(s => [s.id, s]));
-const nameOf = s => s.title || (s.project ? alias(s.project) : s.short ? t("session.short", {id: s.short}) : t("session.unnamed"));
+const nameOf = s => s.title || (s.project ? alias(s.project) :
+  s.short ? t("session.short", {id: s.short}) : t("session.unnamed"));
+const placeOf = s => [s.title && s.project ? alias(s.project) : null, hostName(s.host)].filter(Boolean).join(" · ");
+const accountOf = s => [accountName(s.account),
+  s.account_confidence === "inferred" ? h("span", {className: "sub"}, " ", t("session.likely")) : null];
 
-/* Overview */
-const sessionLink = s => h("a", {className: "title", href: "#sessions", onclick: () => focusSession(s)}, nameOf(s));
-const freeAt = a => a.until ? [" ", t("account.free", {when: when(a.until)})] : null;
-const reasonOf = a => said(a.reason) || t("account.at_limit");
-function attention(a) {
-  const s = byId.get(a.session);
-  const acc = D.accounts.find(x => x.name === a.account);
-  const at = (D.handoffs.find(x => x.session === a.session) || {});
-  const text = {
-    watch_stale: () => [pill("bad", "!", t("attention.watch")), h("span", {className: "grow"}, t("attention.watch_text")),
-      command("claude-relay service status")],
-    account_blocked: () => [pill("bad", "✕", t("status.blocked")), h("span", {className: "grow"},
-      t("attention.account_text", {account: h("b", {}, accountName(a.account)), reason: reasonOf(acc)}), freeAt(acc)),
-      command("claude-relay desktop --list")],
-    host_unreachable: () => [pill("warn", "!", t("machine.no_contact")), h("span", {className: "grow"}, t("attention.host_text",
-      {host: h("b", {}, hostName(a.host)), when: when((D.hosts.find(x => x.name === a.host) || {}).last_contact_at)}))],
-    stopped: () => [pill("warn", "…", t("attention.stopped")), h("span", {className: "grow"},
-      t("attention.stopped_text", {session: sessionLink(s), when: when(at.stopped_at)}))],
-    not_resumed: () => [pill("warn", "↻", t("attention.not_resumed")), h("span", {className: "grow"},
-      t("attention.not_resumed_text", {session: sessionLink(s), when: when(at.listed_at)}))],
-  }[a.kind];
-  return text ? h("li", {}, h("div", {className: "row"}, text())) : null;
-}
+/* The stops that a listed session had, and the sessions that wait for a person. */
+const stops = D.handoffs.filter(m => byId.has(m.session));
+const stopOf = new Map(stops.map(m => [m.session, m]));
+const needs = kind => D.attention.filter(a => a.kind === kind && byId.has(a.session)).map(a => byId.get(a.session))
+  .sort((a, b) => (stopOf.get(b.id).stopped_at || "").localeCompare(stopOf.get(a.id).stopped_at || ""));
+const waits = new Set([...needs("stopped"), ...needs("not_resumed")].map(s => s.id));
 
-function usageWindow(key, w) {
-  const label = t(`window.${key}`);
-  if (w.state !== "measured") {
-    const why = w.state === "reset" ? t("usage_window.reset", {when: when(w.resets_at)}) : t("usage_window.never");
-    return h("div", {className: "window"}, h("div", {className: "row"}, h("span", {}, label), h("span", {className: "muted"}, why)));
-  }
-  const used = Math.round(w.used);
-  const seen = {when: when(w.observed_at)};
-  return h("div", {className: "window"},
-    h("div", {className: "row"}, h("span", {}, label), h("b", {}, t("usage_window.used", {used: format.percent.format(used / 100)}))),
-    h("div", {className: "track", role: "meter", "aria-label": t("usage_window.label", {window: label}), "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": used},
-      h("div", {className: "bar", width: `${Math.min(100, used)}%`})),
-    h("p", {className: "small muted"}, w.precision === "shared" ? t("usage_window.seen_shared", seen) : t("usage_window.seen", seen),
-      w.resets_at ? [", ", t("usage_window.resets", {when: when(w.resets_at)})] : null));
-}
-
-function accountCard(a) {
-  const marked = a.status === "blocked" && a.answered_at;
-  const roles = [];
-  if (a.is_desktop) roles.push(t("account.desktop"));
-  if (a.is_desktop === null) roles.push(t("account.desktop_was"));
-  if (a.is_shell) roles.push(t("account.shell"));
-  if (a.is_next_run) roles.push(t("account.next_run"));
-  if (!a.configured) roles.push(t("account.no_link"));
-  const counts = format.list.format(Object.entries(a.sessions).map(([state, n]) => t(`tally.${state}`, {n})));
-  return h("li", {className: "card"},
-    h("div", {className: "row"}, h("h3", {}, accountName(a.name)),
-      marked ? pill("warn", "!", t("account.marked")) : pill(...STATUS[a.status], t(`status.${a.status}`))),
-    a.email ? h("p", {className: "small muted"}, a.email) : null,
-    roles.map(r => h("p", {className: "roles"}, r)),
-    a.status === "blocked" ? h("p", {className: "roles"}, t("account.reason", {reason: reasonOf(a)}), freeAt(a)) : null,
-    marked ? h("p", {className: "roles"}, t("account.answered", {when: when(a.answered_at)})) : null,
-    marked ? command(`claude-relay reset ${quote(a.name)}`) : null,
-    a.configured ? Object.entries(a.windows).map(([k, w]) => usageWindow(k, w)) : null,
-    h("p", {className: "small muted window"}, counts ? t("account.sessions", {list: counts}) : t("account.no_session")));
-}
-
-function overview() {
-  const items = D.attention.map(attention).filter(Boolean);
-  const moves = D.handoffs.filter(x => !x.stale && byId.has(x.session));
-  const stale = D.handoffs.filter(x => x.stale).length;
-  return [
-    h("h2", {}, t("overview.attention")),
-    h("ul", {className: "list"}, items.length ? items : h("li", {className: "empty"}, t("overview.nothing"))),
-    h("h2", {}, t("overview.accounts")),
-    D.accounts.length ? h("ul", {className: "accounts"}, D.accounts.map(accountCard)) :
-      h("div", {className: "card"}, h("p", {}, t("overview.no_account")), command("claude-relay accounts add <name>")),
-    h("p", {className: "small muted more"}, t("overview.usage", {command: h("code", {}, "claude-relay run")})),
-    moves.length || stale ? [h("h2", {}, t("overview.stops")), h("ul", {className: "list"}, moves.map(m =>
-      h("li", {}, h("div", {className: "row"}, pill(...HANDOFF[m.state], t(`handoff.${m.state}`)),
-        h("span", {className: "grow"}, sessionLink(byId.get(m.session)),
-          h("div", {className: "small muted"}, m.from ? accountName(m.from) : t("account.unknown"), m.to ? ` → ${accountName(m.to)}` : "",
-            " · ", t("handoff.stopped", {when: when(m.stopped_at)}),
-            m.reply_at ? [" · ", t("handoff.replied", {when: when(m.reply_at)})] : null))))),
-      stale ? h("li", {className: "small muted"}, t("overview.stale", {n: stale})) : null)] : null,
-    h("h2", {}, t("overview.machines")),
-    h("ul", {className: "list"}, D.hosts.map(x => h("li", {}, h("div", {className: "row"},
-      x.name === "local" ? pill("ok", "✓", t("machine.here")) : x.reachable ? pill("ok", "✓", t("machine.contact")) :
-        x.reachable === false ? pill("warn", "!", t("machine.no_contact")) :
-          pill("", "?", x.configured ? t("machine.never") : t("machine.not_configured")),
-      h("span", {className: "grow"}, h("b", {}, x.name === "local" ? t("machine.this") : hostName(x.name)),
-        h("div", {className: "small muted"}, t("machine.sessions", {n: x.sessions}),
-          x.last_contact_at ? [" · ", t("machine.reported", {when: when(x.last_contact_at)})] : null)))))),
-    h("details", {className: "more", "data-id": "sources"}, h("summary", {}, t("overview.sources")),
-      h("dl", {}, D.sources.map(s => [h("dt", {}, t(`source.${s.name}`)), h("dd", {}, t(`read.${s.status}`),
-        s.observed_at ? [", ", t("overview.changed", {when: when(s.observed_at)})] : null, s.path ? ` · ${s.path}` : null)]))),
-  ];
-}
-
-/* Lists with filters: the controls stay, only the rows are drawn again. */
-const PAGE = 50;
-let limits = {};  // by list: how many of its rows show, until another view opens
 /* Drawing again removes the control in use, and the keyboard would lose its place. Each control says what it is in
-   data-key, so the new one gets the focus, or the one now in its place when it left the rows shown. Only for the
-   keyboard does the page scroll to it. */
-const keyed = areas => areas.flatMap(a => [...a.querySelectorAll("[data-key]")]);
-function inUse(...areas) {
-  const c = document.activeElement, at = keyed(areas).indexOf(c);
-  return at < 0 ? null : {key: c.dataset.key, at, keyboard: c.matches(":focus-visible")};
-}
-function refocus(was, ...areas) {
-  if (!was) return;
-  const controls = keyed(areas);
-  const again = controls.find(c => c.dataset.key === was.key) || controls[Math.min(was.at, controls.length - 1)];
-  if (again) again.focus({preventScroll: !was.keyboard});
-}
-/* `noun`: what a row is, for its texts: "session" or "artifact". `all`: what a filter's empty option says. */
-function filtered({id, rows, row, controls, match, noun, order, group, bar}) {
-  const f = filters[id] = filters[id] || {};
-  const list = h("ul", {className: "list"});
-  const count = h("p", {className: "small muted", role: "status"});
-  const tools = h("div", {});
-  const more = h("button", {className: "more", onclick: () => {
-    const first = limits[id];
-    limits[id] += PAGE;
-    render();
-    const next = more.hidden && [...list.children].filter(li => li.className !== "group")[first];
-    if (!next) return;
-    next.tabIndex = -1;  // an exported row may have no control
-    (next.querySelector("a,button,input") || next).focus();
-  }}, t("list.more", {n: PAGE}));
-  limits[id] = limits[id] || PAGE;
-  function render() {
-    const was = inUse(tools, list);
-    const found = order(rows.filter(r => match(r, f)));
-    if (bar) tools.replaceChildren(...[bar(found, render)].flat(9).filter(Boolean));  // first: it may clear what the rows show
-    let last;
-    list.replaceChildren(...(found.length ? found.slice(0, limits[id]).flatMap(r => {
-      const head = group && group(r) !== last ? [h("li", {className: "group"}, last = group(r))] : [];
-      return [...head, row(r, render)];
-    }) : [h("li", {className: "empty"}, rows.length ? t("list.no_match") : t(`none.${noun}`))]));
-    const counts = {n: found.length, total: rows.length};
-    count.textContent = found.length < rows.length ? t(`count_of.${noun}`, counts) : t(`count.${noun}`, counts);
-    more.hidden = found.length <= limits[id];
-    refocus(was, tools, list);
-  }
-  const changed = () => { limits[id] = PAGE; remember(); render(); };
-  const inputs = controls.map(c => {
-    if (c.type === "search") return h("label", {className: "search"}, c.label,
-      h("input", {type: "search", value: f[c.key] || "", oninput: e => { f[c.key] = e.target.value; changed(); }}));
-    if (c.type === "check") return h("label", {className: "check"},
-      h("input", {type: "checkbox", checked: !!f[c.key], onchange: e => { f[c.key] = e.target.checked; changed(); }}), c.label);
-    if (f[c.key] && !c.options.some(o => o[0] === f[c.key])) delete f[c.key];
-    return h("label", {}, c.label, h("select", {onchange: e => { f[c.key] = e.target.value; changed(); }},
-      [...(c.all ? [["", c.all]] : []), ...c.options].map(([v, name]) => h("option", {value: v, selected: v === (f[c.key] || "")}, name))));
-  });
+   data-key, so the new one gets the focus, or the one now in its place when it left the rows shown. `to` is another
+   control to go to. Only for the keyboard does the page scroll to it. */
+function again(render, to) {
+  const controls = () => [...app.querySelectorAll("[data-key]:enabled, a[data-key]")];
+  const used = document.activeElement, place = controls().indexOf(used);
+  const key = to || used.dataset.key, keyboard = used.matches(":focus-visible");
   render();
-  return [h("div", {className: "tools"}, inputs), tools, count, list, more];
+  if (!key) return;
+  const now = controls(), next = now.find(c => c.dataset.key === key) || now[Math.min(place, now.length - 1)];
+  if (next) next.focus({preventScroll: !keyboard});
 }
-const options = (rows, key, name) => [...new Set(rows.map(r => r[key] || "?"))].sort()
-  .map(v => [v, v === "?" ? t("account.none") : name(v)]);
-const is = (value, wanted) => !wanted || (value || "?") === wanted;
-const has = (query, ...texts) => !query || query.toLowerCase().split(/\s+/).every(w => texts.join(" ").toLowerCase().includes(w));
 
-let opened = null;
-function focusSession(s) {
+/* The sentence that opens a view, on the band above it. */
+const head = h("div", {});
+const sentence = (line, sub, action) => head.replaceChildren(h("div", {className: "say"},
+  h("div", {}, h("h1", {}, line), sub ? h("p", {}, sub) : null), action || ""));
+const legend = items => h("p", {className: "legend"}, items.filter(Boolean).map(([look, text, sign]) =>
+  h("span", {}, h("span", {className: `key ${look}`, "aria-hidden": "true"}, sign || ""), text)));
+const empty = (...kids) => h("p", {className: "empty"}, kids);
+
+let limits = {};  // by list: how many of its rows show, until another view opens
+const shown = (id, first) => limits[id] || first;
+/* The button that shows `step` rows more. The focus goes to the first new one, which `key` names. */
+function moreButton(id, list, first, step, key, render) {
+  const n = shown(id, first);
+  return n >= list.length ? null : h("button", {type: "button", className: "btn more", "data-key": `more ${id}`,
+    onclick: () => { limits[id] = n + step; again(render, key(list[n])); }},
+    t("list.more", {n: Math.min(step, list.length - n)}));
+}
+/* A filter saved by another version may have a value that this one does not: it goes back to the first of `values`. */
+const settle = (f, key, values) => { if (!values.includes(f[key])) f[key] = values[0]; };
+/* One of a few choices, as buttons side by side: [value, text, count]. */
+const choice = (name, label, choices, value, pick) => h("div", {className: "seg", role: "group", "aria-label": label},
+  choices.map(([v, text, n]) => h("button", {type: "button", "data-key": `${name} ${v}`, onclick: () => pick(v),
+    "aria-pressed": String(v === value)},
+    text, n === undefined ? null : h("span", {className: "count"}, format.number.format(n)))));
+const select = (key, label, choices, value, pick) => h("label", {}, h("span", {className: "sr"}, label),
+  h("select", {"data-key": key, onchange: e => pick(e.target.value)},
+    choices.map(([v, text]) => h("option", {value: v, selected: v === value}, text))));
+const check = (key, label, value, pick) => h("label", {className: "check"},
+  h("input", {type: "checkbox", "data-key": key, checked: !!value, onchange: e => pick(e.target.checked)}), label);
+const search = (label, value, pick) => h("label", {className: "search"}, h("span", {className: "sr"}, label), icon("search"),
+  h("input", {type: "search", placeholder: label, value: value || "", "data-key": "search",
+    oninput: e => pick(e.target.value)}));
+const plain = text => text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+function has(query, ...texts) {
+  const where = plain(texts.filter(Boolean).join(" "));
+  return plain(query || "").split(/\s+/).every(word => where.includes(word));
+}
+
+/* Which account to use, and which one after it. */
+const inUse = a => a.is_desktop !== false;  // null: it was, when `watch` last reported
+const free = a => a.status !== "blocked";
+const answers = a => !free(a) && a.answered_at;  // marked blocked, but it replied later
+const weekOf = a => a.windows.seven_day.state === "measured" ? a.windows.seven_day.used : null;
+const percent = used => format.percent.format(Math.round(used) / 100);
+/* A limit ends by itself. A token that was refused stops only `claude-relay run`: Claude Desktop has a login of its own. */
+const because = (a, ...keys) => !free(a) && !!a.reason && keys.includes(a.reason.key);
+const token = a => because(a, "block.token"), atLimit = a => !free(a) && !because(a, "block.token", "block.billing");
+const reasonOf = a => said(a.reason) || t("account.at_limit");
+const byReturn = (a, b) => atLimit(b) - atLimit(a) || (a.until || "9").localeCompare(b.until || "9");
+/* The one in use; those with no block, the least used week first and the ones not measured last; the blocked ones. */
+const ranked = () => [...D.accounts].sort((a, b) => inUse(b) - inUse(a) || free(b) - free(a) || b.configured - a.configured ||
+  (free(a) ? (weekOf(a) === null) - (weekOf(b) === null) || weekOf(a) - weekOf(b) : token(b) - token(a) || byReturn(a, b)));
+function answer() {
+  const rows = ranked().filter(a => a.configured || inUse(a)), current = rows.find(inUse);
+  const able = a => free(a) || !!current && token(a);  // without Claude Desktop there is only `claude-relay run`
+  const next = rows.find(a => a !== current && able(a)), blocked = rows.filter(a => !able(a)).sort(byReturn);
+  const kind = !rows.length ? "none" : !current ? (next ? "run" : "wait") : current.is_desktop === null ? "stale" :
+    able(current) || answers(current) ? "stay" : next ? "switch" : "wait";
+  return {current, next, blocked, kind};
+}
+
+/* 1. The timeline: one lane per account, a week back and a week ahead */
+const place = time => Math.max(0, Math.min(100, 50 + 50 * (time - NOW) / WEEK));
+const left = time => ({left: `${place(time)}%`});
+const nowMark = h("b", {css: left(NOW)});
+
+function opening() {
+  const {current, next, blocked, kind} = answer(), name = a => strong(accountName(a.name));
+  const [first, then] = blocked, other = blocked.find(a => a !== current && atLimit(a));
+  const known = {
+    none: () => [t("say.no_account"), t("say.no_account_sub"), copyCommand("claude-relay accounts add <name>")],
+    run: () => [t("say.run", {account: name(D.accounts.find(a => a.is_next_run) || next)}), t("say.run_sub"),
+      copyCommand("claude-relay run")],
+    stale: () => [t("say.stale", {account: name(current)}), t("say.stale_sub"), copyCommand("claude-relay service status")],
+    stay: () => [
+      next ? t("say.stay", {account: name(current), next: name(next)}) :
+        other ? t("say.stay_wait", {account: name(current), next: name(other), when: when(other.until)}) :
+          t("say.stay_only", {account: name(current)}),
+      ...(answers(current) ? [t("say.marked_sub", {when: when(current.answered_at)}),
+        copyCommand(`claude-relay reset ${quote(current.name)}`, t("copy.reset"))] :
+      token(current) ? [t("say.token_sub"), copyCommand(`claude-relay accounts add ${quote(current.name)}`)] :
+      [weekOf(current) === null ? t("say.stay_sub") :
+        t("say.measured_sub", {used: percent(weekOf(current)), when: when(current.windows.seven_day.observed_at)}),
+      emailOf(next)])],
+    switch: () => [
+      atLimit(current) ? t("say.switch", {account: name(current), next: name(next), when: when(current.until)}) :
+        t("say.switch_why", {account: name(current), next: name(next), reason: reasonOf(current)}),
+      t("say.switch_sub"), emailOf(next)],
+    wait: () => [
+      !atLimit(first) ? t("say.wait_why", {account: name(first), reason: reasonOf(first)}) :
+        then ? t("say.wait", {account: name(first), when: when(first.until)}) :
+          t("say.wait_one", {account: name(first), when: when(first.until)}),
+      then && atLimit(then) ? t("say.wait_sub", {account: accountName(then.name), when: when(then.until)}) : null],
+  };
+  sentence(...known[kind]());
+}
+
+/* The words and the icon beside a lane's name. */
+function laneState(a, name) {
+  if (!a) return ["ask", "calm", name ? t("lane.no_account") : t("lane.no_name")];
+  if (answers(a)) return ["alert", "warn", t("lane.marked")];
+  if (token(a)) return ["alert", "warn", reasonOf(a)];
+  if (!free(a)) return ["stop", "bad", atLimit(a) ? t("lane.back", {when: when(a.until)}) : reasonOf(a)];
+  const week = weekOf(a);
+  if (a.is_desktop) return ["play", "ok", week === null ? t("lane.using") : t("lane.using_at", {used: percent(week)})];
+  const reported = D.sign_ins[D.sign_ins.length - 1] || {};
+  if (a.is_desktop === null) return ["play", "calm", t("lane.seen", {when: when(reported.to)})];
+  if (week === null) return ["ask", "calm", t("lane.not_measured")];
+  return ["check", "ok", t("lane.measured", {used: percent(week), when: when(a.windows.seven_day.observed_at)})];
+}
+/* Stops less than a day apart share one mark, at the first of them. */
+function together(list, gap) {
+  const groups = [];
+  for (const m of [...list].sort((a, b) => a.stopped_at.localeCompare(b.stopped_at))) {
+    const last = groups[groups.length - 1];
+    if (last && Date.parse(m.stopped_at) - Date.parse(last[0].stopped_at) < gap) last.push(m);
+    else groups.push([m]);
+  }
+  return groups;
+}
+function lanes() {
+  const recent = time => time > NOW - WEEK;
+  const spans = D.sign_ins.map(s => ({account: s.account, open: !s.to, from: Date.parse(s.from),
+    to: s.to ? Date.parse(s.to) : NOW})).filter(s => recent(s.to));
+  const stopped = stops.filter(m => m.stopped_at && recent(Date.parse(m.stopped_at)));
+  const accounts = new Map(ranked().map(a => [a.name, a]));
+  const names = [...new Set([...accounts.keys(), ...spans.map(s => s.account), ...stopped.map(m => m.from).filter(Boolean)])];
+  if (stopped.some(m => !m.from)) names.push(null);
+  if (!names.length) return null;
+  const days = [...Array(15).keys()].map(i => midnight(NOW, i - 7)).filter(d => Math.abs(d - NOW) < WEEK);
+  const lane = name => {
+    const a = accounts.get(name), [sign, look, words] = laneState(a, name), notes = [];
+    const track = h("div", {className: "track"}, days.map(d => h("span", {className: "day", css: left(d)})));
+    const mark = (className, css, fact, text) => {
+      notes.push(fact);
+      track.append(h("span", {className, css, title: fact}, text || ""));
+    };
+    for (const s of spans.filter(x => x.account === name))
+      mark("held", {...left(s.from), width: `${place(s.to) - place(s.from)}%`},
+        s.open ? t("lane.held_now", {from: at(s.from)}) : t("lane.held", {from: at(s.from), to: at(s.to)}));
+    for (const group of together(stopped.filter(m => (m.from || null) === name), DAY))
+      mark("stopmark", left(Date.parse(group[0].stopped_at)),
+        t("lane.stops", {n: group.length, time: at(group[0].stopped_at)}), String(group.length));
+    if (a && !free(a) && a.until) {
+      const end = place(Date.parse(a.until)), late = end > 78, time = at(a.until);
+      mark("off", {left: "50%", width: `${Math.max(0, end - 50)}%`}, t("lane.blocked", {time}));
+      track.append(h("b", {className: `back ${late ? "late" : ""}`,
+        css: late ? {right: `${100 - end}%`} : {left: `${end}%`}},
+      atLimit(a) && !answers(a) ? t("lane.back_at", {time}) : t("lane.mark_until", {time})));
+    }
+    const reset = a && free(a) && a.windows.seven_day.resets_at && Date.parse(a.windows.seven_day.resets_at);
+    if (reset > NOW && reset < NOW + WEEK) mark("zero", left(reset), t("lane.resets", {time: at(reset)}));
+    return h("div", {className: "lane"}, h("div", {className: "who"}, icon(sign, look),
+      h("span", {}, h("b", {}, accountName(name)), h("span", {}, words), h("span", {className: "sr"}, notes.join(". ")))), track);
+  };
+  const passes = spans.slice(1).map((s, i) => {
+    const [from, to] = [names.indexOf(spans[i].account), names.indexOf(s.account)];
+    return recent(s.from) && h("span", {className: "pass",
+      css: {"--x": place(s.from) / 100, "--row-from": Math.min(from, to), "--rows": Math.abs(from - to)}});
+  });
+  return h("section", {className: "board lanes", "aria-label": t("lane.label")},
+    h("div", {className: "axis", "aria-hidden": "true"}, days.map(d => h("span", {css: left(d)}, day(d))), nowMark),
+    h("div", {className: "rows"}, names.map(lane), passes, h("span", {className: "nowline"})),
+    legend([["held", t("lane.key_held")], ["stopmark", t("lane.key_stops"), "n"], ["off", t("lane.key_blocked")],
+      ["zero", t("lane.key_resets")]]));
+}
+
+/* What waits for a person has no time of its own, so it comes before the diary, by next step. */
+function openSession(s) {
   filters.sessions = {q: s.short || nameOf(s)};
-  opened = s.id;
-  remember();
+  view.day = null;
+  view.open = new Set([s.id]);
+}
+function openArtifacts(to) {
+  filters.access = Object.assign({}, filters.access, {to, show: "todo", q: ""});
+  selected.clear();
+}
+function waiting() {
+  const current = D.accounts.find(inUse), counts = D.artifact_counts.by_destination || {};
+  const owed = current && counts[current.name];
+  const item = (name, title, step, more) => h("li", {}, icon(name, "warn"),
+    h("div", {}, h("h3", {}, title), h("p", {className: "sub"}, step), more));
+  const row = s => h("li", {}, h("div", {},
+    h("a", {className: "name", href: "#sessions", "data-key": `see ${s.id}`, onclick: () => openSession(s)}, nameOf(s)),
+    h("span", {className: "sub"}, placeOf(s), " · ", t("handoff.stopped", {when: when(stopOf.get(s.id).stopped_at)}))),
+    copyTitle(s, "ghost"));
+  const rows = (id, list) => [h("ul", {}, list.slice(0, shown(id, 4)).map(row)),
+    moreButton(id, list, 4, 50, s => `see ${s.id}`, show)];
+  const stopped = needs("stopped"), listed = needs("not_resumed");
+  const items = [
+    D.attention.some(a => a.kind === "watch_stale") && item("alert", t("wait.watch"), t("wait.watch_step"),
+      command("claude-relay service status")),
+    ...D.attention.filter(a => a.kind === "host_unreachable").map(a => item("alert", t("wait.host", {host: hostName(a.host)}),
+      t("wait.host_step", {when: when((D.hosts.find(x => x.name === a.host) || {}).last_contact_at)}))),
+    stopped.length && item("stop", t("wait.stopped", {n: stopped.length}), t("wait.stopped_step"), rows("stopped", stopped)),
+    listed.length && item("redo", t("wait.listed", {n: listed.length}), t("wait.listed_step"), rows("listed", listed)),
+    owed && owed.open && item("page", h("a", {className: "jump", href: "#artifacts", onclick: () => openArtifacts(current.name)},
+      t("wait.artifacts", {n: owed.open, account: accountName(current.name)})), t("wait.artifacts_step")),
+  ].filter(Boolean);
+  return h("section", {}, h("h2", {}, t("wait.title")), items.length ? h("ul", {className: "wait"}, items) :
+    empty(icon("check", "ok"), t("wait.nothing")));
 }
 
-function sessionRow(s, render) {
-  const pinned = pins.has(s.id);
-  const move = D.handoffs.find(x => x.session === s.id);
-  const facts = [
-    [t("fact.state"), t(`why.${s.state_reason}`)], [t("fact.account"), t(`confidence.${s.account_confidence}`, {account: accountOf(s)})],
-    [t("fact.active"), full(s.last_activity_at)], [t("fact.transcript"), full(s.evidence_at)],
-    [t("fact.model"), [s.model, s.effort].filter(Boolean).join(", ") || t("fact.unknown")], [t("fact.session"), s.short || t("fact.unknown")],
+function diary() {
+  const next = [], past = [];
+  const add = (iso, sign, look, title, sub) => {
+    if (iso) (Date.parse(iso) > NOW ? next : past).push({iso, sign, look, title, sub});
+  };
+  for (const a of D.accounts) {
+    const account = accountName(a.name), week = a.windows.seven_day;
+    if (a.until && atLimit(a) && !answers(a)) add(a.until, "check", "ok", t("diary.back", {account}), reasonOf(a));
+    else if (a.until) add(a.until, "redo", "calm", t("diary.mark", {account}), reasonOf(a));
+    else if (week.state === "measured") add(week.resets_at, "redo", "calm", t("diary.resets", {account}),
+      t("diary.resets_sub", {used: percent(week.used)}));
+  }
+  D.sign_ins.slice(1).forEach((s, i) => add(s.from, "arrow", "now",
+    t("diary.switch", {from: accountName(D.sign_ins[i].account), to: accountName(s.account)}), t("diary.switch_sub")));
+  for (const group of together(stops.filter(m => m.stopped_at), 6 * HOUR)) {
+    const open = group.filter(m => waits.has(m.session)).length, resumed = group.filter(m => m.state === "resumed").length;
+    add(group[0].stopped_at, "stop", open ? "bad" : "calm", t("diary.stops", {n: group.length}),
+      open ? t("diary.stops_open", {n: open}) : resumed === group.length ? t("diary.stops_all") :
+        t("diary.stops_some", {n: resumed, total: group.length}));
+  }
+  const week = past.filter(e => Date.parse(e.iso) > NOW - WEEK), stale = D.handoffs.filter(m => m.stale).length;
+  const event = e => h("li", {}, clock(e.iso), icon(e.sign, e.look),
+    h("div", {}, h("h3", {}, e.title), h("p", {className: "sub"}, e.sub)));
+  const list = (events, none) => events.length ? h("ul", {className: "events"}, events.map(event)) :
+    h("p", {className: "sub"}, none);
+  return h("div", {className: "side"},
+    h("section", {}, h("h2", {}, t("diary.next")),
+      list(next.sort((a, b) => a.iso.localeCompare(b.iso)), t("diary.next_none"))),
+    h("section", {}, h("h2", {}, t("diary.past")),
+      list(week.sort((a, b) => b.iso.localeCompare(a.iso)), t("diary.past_none")),
+      stale ? h("p", {className: "sub"}, t("diary.stale", {n: stale})) : null));
+}
+
+function windowText(w) {
+  if (w.state === "reset") return t("usage_window.reset", {when: when(w.resets_at)});
+  if (w.state !== "measured") return t("usage_window.never");
+  const seen = {when: when(w.observed_at)};
+  return [t("usage_window.used", {used: percent(w.used)}), ", ",
+    w.precision === "shared" ? t("usage_window.seen_shared", seen) : t("usage_window.seen", seen),
+    w.resets_at ? [", ", t("usage_window.resets", {when: when(w.resets_at)})] : null];
+}
+const facts = rows => h("dl", {className: "facts"},
+  rows.filter(Boolean).map(([name, value]) => [h("dt", {}, name), h("dd", {}, value)]));
+const fold = (id, summary, ...kids) => h("details", {className: "fold", "data-id": id},
+  h("summary", {}, icon("right"), summary), kids);
+function accountFacts(a) {
+  const roles = [a.is_desktop ? t("account.desktop") : a.is_desktop === null ? t("account.desktop_was") : null,
+    a.is_shell && t("account.shell"), a.is_next_run && t("account.next_run"),
+    !a.configured && t("account.no_link")].filter(Boolean);
+  const tally = format.list.format(Object.entries(a.sessions).map(([state, n]) => t(`tally.${state}`, {n})));
+  return h("section", {}, h("h3", {}, accountName(a.name)), facts([
+    [t("fact.status"), free(a) ? t(`status.${a.status}`) : t("account.blocked", {reason: reasonOf(a), when: when(a.until)})],
+    answers(a) && [t("fact.answered"), [t("account.answered", {when: when(a.answered_at)}),
+      command(`claude-relay reset ${quote(a.name)}`)]],
+    ...(a.configured ? Object.entries(a.windows).map(([k, w]) => [t(`window.${k}`), windowText(w)]) : []),
+    roles.length && [t("fact.role"), roles.join(" ")],
+    a.email && [t("fact.email"), [a.email, " ", copyEmail(a, t("copy.button"), "ghost")]],
+    [t("fact.sessions"), tally || t("account.no_session")]]));
+}
+function hostFacts(x) {
+  const contact = x.name === "local" ? t("machine.here") : x.reachable ? t("machine.contact") :
+    x.reachable === false ? t("machine.no_contact") : x.configured ? t("machine.never") : t("machine.not_configured");
+  return [hostName(x.name), [contact, " · ", t("machine.sessions", {n: x.sessions}),
+    x.last_contact_at ? [" · ", t("machine.reported", {when: when(x.last_contact_at)})] : null]];
+}
+const sourceFacts = s => [t(`source.${s.name}`), [t(`read.${s.status}`),
+  s.observed_at ? [", ", t("overview.changed", {when: when(s.observed_at)})] : null,
+  s.path ? h("div", {className: "sub"}, s.path) : null]];
+function overview() {
+  opening();
+  return [lanes(), h("div", {className: "two"}, waiting(), diary()),
+    D.accounts.length ? fold("accounts", t("overview.accounts"), h("p", {className: "sub"}, t("overview.usage")),
+      h("div", {className: "accounts"}, ranked().map(accountFacts))) : null,
+    fold("sources", t("overview.sources"), facts([...D.hosts.map(hostFacts), ...D.sources.map(sourceFacts)]))];
+}
+
+/* 2. Sessions, by the day of their last activity */
+const view = {day: null, open: new Set(), block: null};  // what is open now, and is not remembered
+const STATES = {blocked: ["stop", "bad"], resuming: ["redo", "warn"], running: ["play", "ok"], paused: ["pause", "calm"],
+  unknown: ["ask", "calm"]};
+const PLACES = ["pinned", "waiting", "running"];  // the groups above the days
+const dayOf = s => s.last_activity_at ? midnight(s.last_activity_at) : null;
+const placeIn = s => pins.has(s.id) ? "pinned" : waits.has(s.id) ? "waiting" : s.state === "running" ? "running" : dayOf(s);
+const dayTitle = d => d === null ? t("day.unknown") : d === midnight(NOW) ? t("day.today_is", {day: day(d)}) :
+  d === midnight(NOW, -1) ? t("day.yesterday_is", {day: day(d)}) : day(d);
+
+function sessionFacts(s) {
+  const m = stopOf.get(s.id);
+  return facts([
+    [t("fact.state"), t(`why.${s.state_reason}`)],
+    [t("fact.account"), t(`confidence.${s.account_confidence}`, {account: accountName(s.account)})],
+    [t("fact.active"), full(s.last_activity_at)],
+    [t("fact.transcript"), full(s.evidence_at)],
+    [t("fact.model"), [s.model, s.effort].filter(Boolean).join(", ") || t("fact.unknown")],
+    [t("fact.session"), s.short || t("fact.unknown")],
     [t("fact.started_by"), s.origin === "terminal" ? "claude-relay run" : "Claude Desktop"],
-    s.artifacts ? [t("fact.artifacts"), format.number.format(s.artifacts)] : null,
-    move ? [t("fact.limit"), t("fact.limit_value", {state: t(`handoff.${move.state}`), time: full(move.stopped_at)})] : null,
-  ].filter(Boolean);
-  return h("li", {}, h("div", {className: "row"},
-    h("button", {className: "star", "data-key": `pin ${s.id}`, "aria-pressed": String(pinned), "aria-label": t("session.pin_label", {session: nameOf(s)}),
-      title: pinned ? t("session.unpin") : t("session.pin"),
-      onclick: () => { if (pinned) pins.delete(s.id); else pins.add(s.id); remember(); render(); }}, pinned ? "★" : "☆"),
-    h("div", {className: "grow"}, h("div", {className: "title"}, nameOf(s)),
-      h("div", {className: "small muted"}, [s.title && s.project ? alias(s.project) : null, hostName(s.host), s.starred ? t("session.starred") : null]
-        .filter(Boolean).join(" · "), " · ", t("session.active", {when: when(s.last_activity_at)}))),
-    h("span", {}, accountOf(s), s.account_confidence === "inferred" ? h("span", {className: "small muted"}, " ", t("session.likely")) : null),
-    pill(...STATES[s.state], t(`state.${s.state}`))),
-    h("details", {open: opened === s.id, "data-id": s.id}, h("summary", {}, t("session.details")), h("dl", {}, facts.map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]))));
+    s.artifacts && [t("fact.artifacts"), format.number.format(s.artifacts)],
+    m && [t("fact.limit"), [t(`handoff.${m.state}`), "; ", t("handoff.stopped", {when: at(m.stopped_at)}),
+      m.reply_at ? [", ", t("handoff.replied", {when: at(m.reply_at)})] : null]],
+    s.starred && [t("fact.starred"), t("session.starred")],
+  ]);
+}
+function sessionRow(s, render) {
+  const open = view.open.has(s.id), pinned = pins.has(s.id), id = `about-${s.id}`, today = dayOf(s) === midnight(NOW);
+  const flip = (set, on) => { if (on) set.delete(s.id); else set.add(s.id); };
+  const title = h("button", {type: "button", className: "hit", "data-key": `open ${s.id}`, "aria-expanded": String(open),
+    "aria-controls": id, onclick: () => { flip(view.open, open); again(render); }},
+    h("span", {className: "name"}, nameOf(s)),
+    h("span", {className: "sub"}, placeOf(s), h("span", {className: "narrow"}, " · ", accountOf(s))));
+  const pin = h("button", {type: "button", className: "star", "data-key": `pin ${s.id}`, "aria-pressed": String(pinned),
+    "aria-label": t("session.pin_label", {session: nameOf(s)}), title: pinned ? t("session.unpin") : t("session.pin"),
+    onclick: () => { flip(pins, pinned); remember(); again(render); }}, icon("star"));
+  return h("li", {className: open ? "open" : ""},
+    h("div", {className: "session"}, clock(s.last_activity_at, typeof placeIn(s) === "string" && !today), title,
+      h("span", {className: "wide"}, accountOf(s)), badge(...STATES[s.state], t(`state.${s.state}`)), pin,
+      icon("down", "chevron")),
+    h("div", {id, hidden: !open, className: "about"}, open ? [sessionFacts(s), copyTitle(s)] : null));
 }
 
 function sessions() {
-  const o = D.sessions_omitted;
-  const left = format.list.format([o.archived ? t("sessions.archived", {n: o.archived}) : null, o.older ? t("sessions.older", {n: o.older}) : null,
-    o.over_cap ? t("sessions.over_cap", {n: o.over_cap, cap: D.sessions.length}) : null].filter(Boolean));
-  return [filtered({
-    id: "sessions", rows: D.sessions, noun: "session", row: sessionRow,
-    controls: [{type: "search", key: "q", label: t("list.search")},
-      {key: "account", label: t("list.account"), all: t("list.all_accounts"), options: options(D.sessions, "account", accountName)},
-      {key: "host", label: t("list.machine"), all: t("list.all_machines"), options: options(D.sessions, "host", hostName)},
-      {key: "state", label: t("list.state"), all: t("list.all_states"),
-        options: Object.keys(STATES).filter(k => D.sessions.some(s => s.state === k)).map(k => [k, t(`state.${k}`)])},
-      {type: "check", key: "pinned", label: t("list.pinned")}],
-    match: (s, f) => is(s.account, f.account) && is(s.host, f.host) && is(s.state, f.state) && (!f.pinned || pins.has(s.id)) &&
-      has(f.q, nameOf(s), s.project ? alias(s.project) : "", hostName(s.host), s.account ? accountName(s.account) : "", s.short || "", s.model || ""),
-    order: rows => rows.sort((a, b) => pins.has(b.id) - pins.has(a.id) || (b.last_activity_at || "").localeCompare(a.last_activity_at || "")),
-  }), left ? h("p", {className: "small muted more"}, t("sessions.left_out", {list: left})) : null];
+  const all = [...D.sessions].sort((a, b) => (b.last_activity_at || "").localeCompare(a.last_activity_at || ""));
+  const f = filters.sessions = Object.assign({}, filters.sessions), o = D.sessions_omitted;
+  settle(f, "state", ["", ...Object.keys(STATES)]);
+  const running = all.filter(s => s.state === "running").length;
+  const outside = format.list.format([o.archived ? t("sessions.archived", {n: o.archived}) : null,
+    o.older ? t("sessions.older", {n: o.older}) : null,
+    o.over_cap ? t("sessions.over_cap", {n: o.over_cap, cap: all.length}) : null].filter(Boolean));
+  sentence(t("say.sessions", {waiting: t("sessions.waiting", {n: waits.size}, strong),
+      running: t("sessions.running", {n: running}, strong)}),
+    [t("sessions.recent", {n: all.length}), " ", outside ? t("sessions.left_out", {list: outside}) : ""]);
+  const strip = h("div", {className: "strip", role: "group", "aria-label": t("sessions.by_day")});
+  const states = h("div", {}), count = h("p", {className: "sub", role: "status"}), body = h("div", {});
+  const changed = change => { change(); limits = {}; remember(); again(render); };
+  const days = [...Array(15).keys()].map(i => midnight(NOW, i - 14));
+
+  function bin(d, i, rows, most) {
+    const bad = rows.filter(s => waits.has(s.id)).length, name = [dayTitle(d), t("count.session", {n: rows.length})];
+    if (bad) name.push(t("sessions.waiting", {n: bad}));
+    const bar = (look, n) => n ? h("i", {className: look, css: {height: `${82 * n / most}%`}}) : null;
+    return h("button", {type: "button", "data-key": `day ${d}`, "aria-pressed": String(view.day === d),
+      disabled: !rows.length && view.day !== d, "aria-label": name.join(", "),
+      onclick: () => changed(() => { view.day = view.day === d ? null : d; })},
+      h("span", {className: "bin"}, h("span", {className: "n"}, rows.length ? format.number.format(rows.length) : ""),
+        bar("off", bad), bar("held", rows.length - bad)),
+      h("span", {className: "tick"},
+        h("span", {className: "wide"}, i === 14 ? t("day.today") : weekday(d)),
+        h("span", {className: i === 14 ? "narrow" : ""}, dayNumber(d))));
+  }
+  function render() {
+    const typed = all.filter(s => (!f.account || (s.account || "?") === f.account) &&
+      (!f.project || s.project === f.project) && (!f.host || s.host === f.host) &&
+      (!f.pinned || pins.has(s.id)) && has(f.q, nameOf(s), s.project && alias(s.project), hostName(s.host),
+        s.account && accountName(s.account), s.short, s.model));
+    const inState = typed.filter(s => !f.state || s.state === f.state);
+    const found = inState.filter(s => view.day === null || dayOf(s) === view.day);
+    const bins = days.map(d => inState.filter(s => dayOf(s) === d)), most = Math.max(1, ...bins.map(b => b.length));
+    strip.replaceChildren(...days.map((d, i) => bin(d, i, bins[i], most)));
+    const kinds = Object.keys(STATES).map(k => [k, t(`state.${k}`), typed.filter(s => s.state === k).length]);
+    states.replaceChildren(choice("state", t("list.state"),
+      [["", t("list.all_states"), typed.length], ...kinds.filter(([k, , n]) => n || k === f.state)],
+      f.state, v => changed(() => { f.state = v; })));
+    const rank = s => (PLACES.indexOf(placeIn(s)) + PLACES.length + 1) % (PLACES.length + 1);  // the days come after them
+    const list = found.sort((a, b) => rank(a) - rank(b)), groups = new Map(), n = shown("sessions", 40);
+    list.forEach((s, i) => {
+      const key = placeIn(s);
+      if (!groups.has(key)) groups.set(key, {rows: [], total: 0});
+      groups.get(key).total++;
+      if (i < n) groups.get(key).rows.push(s);
+    });
+    const group = ([key, {rows, total}]) => h("section", {className: "group"},
+      h("h2", {}, typeof key === "string" ? t(`place.${key}`) : dayTitle(key),
+        h("span", {className: "count"}, format.number.format(total))),
+      h("ul", {className: "panel"}, rows.map(s => sessionRow(s, render))));
+    const clear = () => h("button", {type: "button", className: "btn", "data-key": "clear",
+      onclick: () => { filters.sessions = {}; view.day = null; remember(); again(show, "search"); }}, t("list.clear"));
+    body.replaceChildren(...[...groups].filter(([, g]) => g.rows.length).map(group),
+      moreButton("sessions", list, 40, 40, s => `open ${s.id}`, render) || "",
+      found.length ? "" : all.length ? empty(t("list.no_match"), clear()) : empty(t("none.session")));
+    const counts = {n: found.length, total: all.length}, only = view.day;
+    count.replaceChildren(found.length < all.length ? t("count_of.session", counts) : t("count.session", counts),
+      only === null ? "" : h("button", {type: "button", className: "btn ghost", "data-key": "any day",
+        onclick: () => { view.day = null; again(render, `day ${only}`); }}, t("list.any_day", {day: day(only)})));
+  }
+  const options = (key, any, name) => {
+    const values = [...new Set(all.map(s => s[key]).filter(Boolean))].sort();
+    if (key === "account" && all.some(s => !s.account)) values.push("?");
+    settle(f, key, ["", ...values]);
+    return select(key, t(`list.${key}`), [["", any], ...values.map(v => [v, v === "?" ? accountName(null) : name(v)])],
+      f[key], v => changed(() => { f[key] = v; }));
+  };
+  const tools = h("div", {className: "tools"}, search(t("list.search_sessions"), f.q, v => changed(() => { f.q = v; })),
+    options("account", t("list.all_accounts"), accountName),
+    options("project", t("list.all_projects"), alias), options("host", t("list.all_machines"), hostName),
+    check("pinned", t("list.pinned"), f.pinned, v => changed(() => { f.pinned = v; })));
+  render();
+  return [h("section", {className: "board days"}, h("h2", {}, t("sessions.by_day")),
+    legend([["off", t("place.waiting")], ["held", t("sessions.key_others")]]), strip),
+    tools, h("div", {className: "tools"}, states, count), body];
 }
 
-/* Artifacts */
-const isLink = a => a.url && a.url.startsWith("https://");
-const artifactTitle = a => isLink(a) ? h("a", {className: "title", href: a.url, target: "_blank", rel: "noopener noreferrer"}, titleOf(a)) :
-  h("span", {className: "title"}, titleOf(a));
-const copyLink = a => isLink(a) ? h("button", {onclick: () => copy(a.url), "aria-label": t("artifact.copy_label", {title: titleOf(a)})}, t("artifact.copy")) : null;
-const sessionsOf = a => a.sessions.map(id => byId.get(id)).filter(Boolean).map(nameOf);
-function artifactRow(a) {
-  const from = sessionsOf(a).join(", ");
-  return h("li", {}, h("div", {className: "row"},
-    h("div", {className: "grow"}, artifactTitle(a),
-      h("div", {className: "small muted"}, from ? `${from} · ` : "", t("artifact.updated", {when: when(a.updated_at)}))),
-    h("span", {}, accountName(a.owner)),
-    a.shared_at ? pill("ok", "✓", t("artifact.shared")) : pill("warn", "…", t("artifact.not_shared")),
-    copyLink(a)));
-}
-
-/* By destination: what this account still has to be given, and the command that records it. */
-const ACCESS = {pending: ["warn", "…"], recheck: ["warn", "↻"], legacy: ["warn", "?"], sent: ["info", "→"], confirmed: ["ok", "✓"]};
-const TODO = ["pending", "recheck", "legacy"];
+/* 3. Artifacts: what each account still has to be given, by who published it, because only that account can share it.
+   Without a record of the accounts (no Claude Desktop, or a file that could not be read) it shows the old mark. */
+const ACCESS = {recheck: ["redo", "warn"], legacy: ["ask", "warn"], sent: ["arrow", "calm"], confirmed: ["check", "ok"],
+  shared: ["check", "ok"]};
+const RECORDS = ["sent", "confirmed", "pending"];
+const TODO = ["pending", "recheck", "legacy", "not_shared"];
 const selected = new Set();
-const quote = s => /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'"'"'`)}'`;
-
-function byDestination(counts) {
-  const f = filters.access = Object.assign({show: "todo", record: "sent"}, filters.access);
-  if (!counts[f.to]) f.to = (D.accounts.find(a => a.is_desktop && counts[a.name]) || {name: Object.keys(counts)[0]}).name;
-  const left = name => counts[name].all ? t("artifacts.left", {account: accountName(name), open: counts[name].open, older: counts[name].all - counts[name].open}) :
-    t("artifacts.left_none", {account: accountName(name)});
-  let chosenFor = f.to;
-  const bar = (found, render) => {
-    if (D.export) return null;
-    if (f.to !== chosenFor) selected.clear();  // what was picked for one account is not for another
-    chosenFor = f.to;
-    for (const url of selected) if (!found.some(a => a.url === url)) selected.delete(url);
-    const links = found.map(a => a.url).filter(u => selected.has(u));
-    const email = (D.accounts.find(a => a.name === f.to) || {}).email;
-    const all = found.length > 0 && links.length === found.length;
-    return h("div", {className: "card batch"},
-      h("div", {className: "tools"},
-        h("button", {"data-key": "all", disabled: !found.length, onclick: () => { found.forEach(a => all ? selected.delete(a.url) : selected.add(a.url)); render(); }},
-          all ? t("artifacts.select_none") : t("artifacts.select_all", {n: found.length})),
-        email ? h("button", {onclick: () => copy(email), title: email}, t("artifacts.copy_email", {account: accountName(f.to)})) : null,
-        h("label", {}, t("artifacts.record"), h("select", {"data-key": "record", onchange: e => { f.record = e.target.value; remember(); render(); }},
-          ["sent", "confirmed", "pending"].map(v => h("option", {value: v, selected: v === f.record}, t(`access.${v}`)))))),
-      links.length ? command(`claude-relay artifacts access ${links.map(quote).join(" ")} --to ${quote(f.to)} --state ${f.record}`) :
-        h("p", {className: "small muted"}, t("artifacts.record_help")));
-  };
-  const row = (a, render) => {
-    const from = sessionsOf(a).join(", ");
-    const state = a.access[f.to];
-    return h("li", {}, h("div", {className: "row"},
-      isLink(a) ? h("label", {className: "pick"}, h("input", {type: "checkbox", "data-key": `pick ${a.url}`, checked: selected.has(a.url), "aria-label": t("artifact.select", {title: titleOf(a)}),
-        onchange: e => { if (e.target.checked) selected.add(a.url); else selected.delete(a.url); render(); }})) : null,
-      h("div", {className: "grow"}, artifactTitle(a),
-        h("div", {className: "small muted"}, from ? `${from} · ` : a.open ? "" : [t("artifact.older"), " · "], t("artifact.updated", {when: when(a.updated_at)}))),
-      pill(...ACCESS[state], t(`access.${state}`)),
-      copyLink(a)));
-  };
-  return [
-    h("p", {className: "muted intro"}, t("artifacts.intro_access")),
-    filtered({
-      id: "access", rows: D.artifacts, noun: "artifact", row, bar, group: a => t("artifacts.group", {account: accountName(a.owner)}),
-      controls: [
-        {key: "to", label: t("list.destination"), options: Object.keys(counts).map(n => [n, left(n)])},
-        {key: "show", label: t("list.show"), all: t("list.all_artifacts"),
-          options: [["todo", t("access.pending")], ["sent", t("access.sent")], ["confirmed", t("access.confirmed")]]},
-        {type: "search", key: "q", label: t("list.search")},
-        {type: "check", key: "closed", label: t("list.closed")}],
-      match: (a, x) => {
-        const state = a.access[x.to];
-        return state !== "owner" && (!x.show || (x.show === "todo" ? TODO.includes(state) : state === x.show)) && (x.closed || a.open) &&
-          has(x.q, titleOf(a), accountName(a.owner), a.url || "", ...sessionsOf(a));
-      },
-      order: rows => rows.sort((a, b) => a.owner.localeCompare(b.owner) || (b.updated_at || "").localeCompare(a.updated_at || "")),
-    })];
-}
+const isLink = a => a.url && a.url.startsWith("https://");
+const sessionsOf = a => a.sessions.map(id => byId.get(id)).filter(Boolean).map(nameOf);
 
 function artifacts() {
-  const counts = D.artifact_counts.by_destination;
-  if (counts && Object.keys(counts).length) return byDestination(counts);
-  return [
-    h("p", {className: "muted intro"}, t("artifacts.intro")),
-    filtered({
-      id: "artifacts", rows: D.artifacts, noun: "artifact", row: artifactRow,
-      controls: [{type: "search", key: "q", label: t("list.search")},
-        {key: "owner", label: t("list.owner"), all: t("list.all_accounts"), options: options(D.artifacts, "owner", accountName)},
-        {type: "check", key: "open", label: t("list.recent")}, {type: "check", key: "unshared", label: t("list.not_shared")}],
-      match: (a, f) => is(a.owner, f.owner) && (!f.open || a.open) && (!f.unshared || !a.shared_at) &&
-        has(f.q, titleOf(a), accountName(a.owner), a.url || "", ...sessionsOf(a)),
-      order: rows => rows,
-    })];
+  const counts = D.artifact_counts.by_destination || {}, given = Object.keys(counts).length > 0;
+  const names = [...new Set([...ranked().map(a => a.name).filter(n => counts[n]), ...Object.keys(counts)])];
+  const id = given ? "access" : "artifacts", first = given ? {} : {closed: true};
+  const f = filters[id] = Object.assign(first, filters[id]);
+  if (given && !counts[f.to]) f.to = (D.accounts.find(a => inUse(a) && counts[a.name]) || {name: names[0]}).name;
+  const pick = !D.export && given, account = name => D.accounts.find(a => a.name === name) || {};
+  const stateFor = (a, name) => given ? a.access[name] : a.shared_at ? "shared" : "not_shared";
+  const todo = (a, name) => TODO.includes(stateFor(a, name));
+  const of = name => D.artifacts.filter(a => stateFor(a, name) !== "owner" && (f.closed || a.open));
+  const board = h("section", {className: "board give"}), body = h("div", {});
+  const dock = h("div", {className: "dock", hidden: true});
+  const changed = change => { change(); remember(); again(render); };
+
+  function destination(name, most) {
+    const all = of(name), n = all.filter(a => todo(a, name)).length, share = x => ({width: `${100 * x / most}%`});
+    return h("button", {type: "button", className: "destination", "data-key": `to ${name}`,
+      "aria-pressed": String(name === f.to), onclick: () => changed(() => { f.to = name; selected.clear(); limits = {}; })},
+      h("span", {className: "who"}, h("span", {}, h("b", {}, accountName(name)),
+        h("span", {}, n ? t("artifacts.left", {n}) : t("artifacts.left_none")))),
+      h("span", {className: "delivered"},
+        h("span", {className: "rail"}, h("i", {className: "held", css: share(all.length - n)}),
+          h("i", {className: "soft", css: share(n)})),
+        h("span", {}, t("artifacts.delivered", {done: all.length - n, total: all.length}))));
+  }
+  const tick = (key, label, checked, change) => h("label", {className: "pick"},
+    h("input", {type: "checkbox", "data-key": key, checked, "aria-label": label, onchange: () => { change(); again(render); }}));
+  const flip = (url, on) => { if (on) selected.delete(url); else selected.add(url); };
+  function row(a) {
+    const state = stateFor(a, f.to), title = titleOf(a), on = selected.has(a.url);
+    return h("li", {},
+      pick && isLink(a) ? tick(`pick ${a.url}`, t("artifact.select", {title}), on, () => flip(a.url, on)) : h("span", {}),
+      clock(a.updated_at),
+      h("div", {}, isLink(a) ? h("a", {className: "name", href: a.url, target: "_blank", rel: "noopener noreferrer"},
+        title, "\u2060", icon("out")) : h("span", {className: "name"}, title),
+        h("div", {className: "sub"}, sessionsOf(a).join(", ") || (a.open ? "" : t("artifact.older")))),
+      ACCESS[state] ? badge(...ACCESS[state], t(`access.${state}`)) : h("span", {}),
+      isLink(a) ? copyButton(a.url, t("copy.link"), t("copy.link_done"), "ghost") : null);
+  }
+  function batch([owner, list]) {
+    const from = account(owner), who = accountName(owner), key = `from ${owner}`;
+    const links = list.filter(isLink).map(a => a.url), every = links.length > 0 && links.every(url => selected.has(url));
+    const to = f.show === "todo" && from.email && account(f.to).email;
+    return h("section", {className: pick ? "panel batch" : "panel batch still"},
+      h("div", {className: "batch-head"},
+        pick ? tick(`all ${owner}`, t("artifacts.select_all", {n: links.length, account: who}), every,
+          () => links.forEach(url => flip(url, every))) : h("span", {}),
+        h("div", {}, h("h2", {}, t("artifacts.group", {n: list.length, account: who})),
+          to ? h("p", {className: "sub"}, t("artifacts.group_step", {from: from.email, to})) : null),
+        to ? copyEmail(from, t("copy.email"), "ghost") : null),
+      h("ul", {}, list.slice(0, shown(key, 12)).map(row)),
+      moreButton(key, list, 12, 50, a => `pick ${a.url}`, render));
+  }
+  function render() {
+    const all = of(f.to), missing = all.filter(a => todo(a, f.to)).length, who = strong(accountName(f.to));
+    const found = all.filter(a => (!f.show || (f.show === "todo" ? todo(a, f.to) : stateFor(a, f.to) === f.show)) &&
+      has(f.q, titleOf(a), accountName(a.owner), a.url, ...sessionsOf(a)));
+    if (given) sentence(missing ? t("say.artifacts", {n: missing, account: who}, strong) :
+      t("say.artifacts_none", {account: who}), t("artifacts.intro_access"),
+      emailOf(account(f.to)));
+    else sentence(t("say.artifacts_all", {n: D.artifacts.length}, strong), t("artifacts.intro"));
+    const most = Math.max(1, ...names.map(n => of(n).length));
+    board.replaceChildren(h("h2", {}, t("artifacts.board")),
+      h("div", {role: "group", "aria-label": t("list.destination")}, names.map(n => destination(n, most))),
+      legend([["held", t("artifacts.key_done")], ["soft", t("access.pending")]]));
+    const owners = new Map();
+    for (const a of found.sort((x, y) => (y.updated_at || "").localeCompare(x.updated_at || "")))
+      owners.set(a.owner, [...(owners.get(a.owner) || []), a]);
+    const done = f.show === "todo" && !f.q && !missing && all.length;
+    body.replaceChildren(...[...owners].sort((x, y) => y[1].length - x[1].length).map(batch),
+      found.length ? "" : done ? empty(icon("check", "ok"), t("say.artifacts_none", {account: who})) :
+        empty(D.artifacts.length ? t("list.no_match") : t("none.artifact")));
+    for (const url of selected) if (!found.some(a => a.url === url)) selected.delete(url);
+    const links = [...selected].map(quote).join(" ");
+    const text = `claude-relay artifacts access ${links} --to ${quote(f.to || "")} --state ${f.record}`;
+    dock.hidden = !selected.size;
+    if (selected.size) dock.replaceChildren(h("div", {}, h("b", {role: "status"}, t("artifacts.selected", {n: selected.size})),
+      h("label", {}, t("artifacts.record"), " ",
+        h("select", {"data-key": "record", onchange: e => changed(() => { f.record = e.target.value; })},
+          RECORDS.map(v => h("option", {value: v, selected: v === f.record}, t(`access.${v}`))))),
+      h("button", {type: "button", className: "btn ghost", "data-key": "none",
+        onclick: () => { selected.clear(); again(render, `to ${f.to}`); }}, t("artifacts.select_none")),
+      h("button", {type: "button", className: "btn main", "data-key": "record it", title: text,
+        onclick: () => copy(text, t("copy.command_done"))}, icon("copy"), t("copy.command"))));
+  }
+  const choices = given ? [["todo", t("access.pending")], ["sent", t("access.sent")], ["confirmed", t("access.confirmed")],
+    ["", t("list.all_artifacts")]] : [["", t("list.all_artifacts")], ["not_shared", t("access.not_shared")]];
+  settle(f, "show", choices.map(([v]) => v));
+  settle(f, "record", RECORDS);
+  const tools = h("div", {className: "tools"}, search(t("list.search_artifacts"), f.q, v => changed(() => { f.q = v; })),
+    select("show", t("list.show"), choices, f.show, v => changed(() => { f.show = v; })),
+    check("closed", t("list.closed"), f.closed, v => changed(() => { f.closed = v; })));
+  render();
+  return [given ? board : null, tools, pick ? h("p", {className: "sub"}, t("artifacts.record_help")) : null, body, dock];
 }
 
-/* Usage */
+/* 4. Usage: one line per part, all at the same scale, in 14 blocks of 24 hours up to the last refresh */
 const MEASURES = ["output", "input", "cache_read", "cache_write", "requests"];
-const GROUPS = ["account", "project", "model", "host", "activity", "origin"];
-const TOP = 8;
-const exact = r => MEASURES.map(k => `${t(`measure.${k}`)}: ${format.number.format(r[k])}`).join("\n");
+const GROUPS = ["account", "project", "model", "activity", "origin", "host"];
+const TALL = 104;  // px of the highest block
+const sum = list => list.reduce((a, b) => a + b, 0);
+const add = (a, b) => a.map((v, i) => v + b[i]);
+const part = (n, all) => all ? (n && n / all < 0.01 ? "<" : "") + format.percent.format(Math.max(n && 0.01, n / all)) : "";
+const short = n => format.compact.format(n);
 function keyName(group, key) {
   const known = key !== null && key !== undefined;
-  if (group === "account") return known ? accountName(key) : t("account.none");
-  if (group === "host") return !known ? t("usage.unknown_machine") : key === "local" ? t("machine.this") : hostName(key);
+  if (group === "account") return accountName(key);
+  if (group === "host") return known ? hostName(key) : t("usage.unknown_machine");
   if (!known) return t("usage.unknown");
   if (group === "origin") return t(`origin.${key}`);
   if (group === "activity") return t(`activity.${key}`);
   return group === "project" ? alias(key) : key;
 }
-function usageGroup(group, report, measure) {
-  const rows = [...report.by[group]].sort((a, b) => b[measure] - a[measure]);
-  const total = report.totals[measure];
-  const top = rows.slice(0, rows.length > TOP + 1 ? TOP : TOP + 1);
-  const rest = rows.slice(top.length);
-  const shown = top.map(r => [keyName(group, r.key), r]);
-  if (rest.length) shown.push([t("usage.others", {n: rest.length}), rest.reduce((sum, r) => Object.fromEntries(MEASURES.map(k => [k, (sum[k] || 0) + r[k]])), {})]);
-  const most = Math.max(1, ...shown.map(([, r]) => r[measure]));
-  const share = n => ` ${n / total < 0.01 ? "<" : ""}${format.percent.format(Math.max(0.01, n / total))}`;
-  return h("section", {className: "card"}, h("table", {}, h("caption", {}, t(`group.${group}`)),
-    h("tbody", {}, shown.map(([name, r]) => h("tr", {title: exact(r)}, h("th", {scope: "row"}, name,
-      h("div", {className: "track", "aria-hidden": "true"}, h("div", {className: "bar", width: `${100 * r[measure] / most}%`}))),
-      h("td", {}, format.compact.format(r[measure]), h("span", {className: "small muted"}, total && r[measure] ? share(r[measure]) : "")))))));
+function compared(now, before) {
+  if (!before) return now ? t("change.new") : t("change.none");
+  const by = now / before - 1;
+  return by > 9 ? t("change.times", {n: Math.round(now / before)}) : Math.abs(by) < 0.005 ? t("change.none") :
+    format.change.format(by);
 }
+
 function usage() {
-  if (!D.usage) return [h("div", {className: "card"}, h("p", {}, D.export ? t("usage.none_export") : t("usage.none")),
-    command("claude-relay observe refresh"))];
-  const f = filters.usage = Object.assign({days: "7", measure: "output"}, filters.usage);
-  const body = h("div", {});
-  const choice = (key, label, choices) => h("label", {}, label, h("select", {onchange: e => { f[key] = e.target.value; remember(); render(); }},
-    choices.map(([v, name]) => h("option", {value: v, selected: v === f[key]}, name))));
-  function render() {
-    const r = D.usage.find(u => String(u.days) === f.days) || D.usage[0];
-    const c = r.coverage;
-    body.replaceChildren(
-      h("dl", {className: "tiles"}, MEASURES.map(k => h("div", {title: format.number.format(r.totals[k])}, h("dt", {}, t(`measure.${k}`)), h("dd", {}, format.compact.format(r.totals[k]))))),
-      r.totals.requests ? h("div", {className: "groups"}, GROUPS.map(g => usageGroup(g, r, f.measure))) :
-        h("p", {className: "empty"}, t("usage.empty")),
-      h("h2", {}, t("usage.limits")),
-      h("ul", {className: "notes"}, [
-        t("usage.unassigned", {n: c.unassigned}),
-        c.conflicts ? t("usage.conflicts", {n: c.conflicts}) : null,
-        c.without_id ? t("usage.without_id", {n: c.without_id}) : null,
-        c.partial_sessions ? t("usage.partial", {n: c.partial_sessions}) : null,
-        ...c.notes.map(said)].filter(Boolean).map(text => h("li", {}, text))));
+  const days = D.usage && D.usage_days;
+  if (!days) {
+    sentence(t("say.no_usage"), D.export ? t("usage.none_export") : t("usage.none"),
+      copyCommand("claude-relay observe refresh"));
+    return [];
   }
+  const f = filters.usage = Object.assign({}, filters.usage);
+  settle(f, "days", ["7", "1", "14"]);
+  settle(f, "measure", MEASURES);
+  settle(f, "group", GROUPS);
+  const end = i => Date.parse(days.to) - (13 - i) * DAY, today = i => midnight(end(i)) === midnight(NOW);
+  const box = h("div", {className: "drawn"});
+  const changed = change => { change(); remember(); again(render); };
+  const refresh = () => copyCommand("claude-relay observe refresh", t("copy.refresh"));
+
+  function render() {
+    const n = Number(f.days), last = r => sum(r.slice(14 - n)), before = r => sum(r.slice(14 - 2 * n, 14 - n));
+    const all = days.totals[f.measure], most = Math.max(1, ...all), sorted = [...all].sort((a, b) => a - b);
+    const median = (sorted[6] + sorted[7]) / 2, period = n === 1 ? t("usage.day") : t("usage.days", {n});
+    const total = strong(short(last(all))), value = last(all) >= 1e6 ? t("amount.large", {value: total}) : total;
+    sentence(t(`total.${f.measure}`, {value, period}), [
+      n === 14 ? t("usage.no_before") : !before(all) ? t("usage.nothing_before", {period}) :
+        t("usage.before", {change: compared(last(all), before(all)), period}), " ",
+      t("usage.read", {when: when(D.usage_coverage.refreshed_at)})], refresh());
+    const parts = days.by[f.group].map(r => ({name: keyName(f.group, r.key), r: r[f.measure]})).filter(p => sum(p.r))
+      .sort((a, b) => last(b.r) - last(a.r) || sum(b.r) - sum(a.r));
+    const first = parts.length <= 9 ? parts.length : 8, own = shown("usage", first), rest = parts.slice(own);
+    const rows = [...parts.slice(0, own),
+      ...(rest.length ? [{name: t("usage.others", {n: rest.length}), r: rest.map(p => p.r).reduce(add)}] : [])];
+    const more = moreButton("usage", parts, first, parts.length, () => `group ${f.group}`, render);
+    box.replaceChildren(chart(all, rows, {n, last, most, median, more}),
+      h("div", {className: "two"}, unusual(all, median), unsaid(last)), table(all, rows));
+  }
+
+  function chart(all, rows, {n, last, most, median, more}) {
+    const read = h("p", {className: "read"}), lines = [], tall = v => ({height: `${TALL * v / most}px`});
+    /* Shows one block in every line, or the whole period. */
+    const tell = i => {
+      for (const {value, blocks, r} of lines) {
+        blocks.forEach((b, j) => b.classList.toggle("at", j === i));
+        const [mine, whole] = i === null ? [last(r), last(all)] : [r[i], all[i]];
+        value.textContent = r === all ? short(mine) : `${short(mine)} · ${part(mine, whole) || format.percent.format(0)}`;
+      }
+      read.replaceChildren(...[i === null ? t("usage.pick") :
+        t("usage.at", {time: strong(at(end(i))), value: short(all[i])})].flat());
+    };
+    const move = (e, i) => {
+      const to = lines[0].blocks[{ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: 13}[e.key]];
+      if (to) { e.preventDefault(); to.focus(); }
+    };
+    /* The first line has the controls: one stop for Tab, and the arrows go from block to block. */
+    const stop = view.block === null ? 13 : view.block;
+    const control = (v, i) => ({type: "button", "data-key": `block ${i}`, tabIndex: i === stop ? 0 : -1,
+      "aria-pressed": String(view.block === i), "aria-label": t("usage.block", {time: at(end(i)), value: short(v)}),
+      onfocus: () => tell(i), onblur: () => tell(view.block), onkeydown: e => move(e, i)});
+    const line = (name, r, first) => {
+      const value = h("span", {}), blocks = r.map((v, i) => h(first ? "button" : "span",
+        Object.assign({className: i < 14 - n ? "block before" : "block", onpointerenter: () => tell(i),
+          onclick: () => { view.block = view.block === i ? null : i; again(render); }}, first && control(v, i)),
+        h("i", {css: tall(v)})));
+      lines.push({value, blocks, r});
+      const height = Math.max(56, TALL * Math.max(...r) / most + 14);
+      return h("div", {className: first ? "part whole" : "part", css: {height: `${height}px`}},
+        h("div", {className: "who"}, h("span", {}, h("b", {}, name), value)),
+        first ? h("div", {className: "blocks", role: "group", "aria-label": t("usage.blocks")}, blocks,
+          h("span", {className: "median", css: {bottom: `${TALL * median / most}px`}})) :
+          h("div", {className: "blocks", "aria-hidden": "true"}, blocks));
+    };
+    const drawn = [line(t("usage.all"), all, true), ...rows.map(p => line(p.name, p.r))];
+    tell(view.block);
+    const ticks = all.map((_, i) => h("span", {}, today(i) ? t("day.today") : dayNumber(end(i))));
+    const periods = ["1", "7", "14"].map(d => [d, d === "1" ? t("usage.day") : t("usage.days", {n: Number(d)})]);
+    return h("section", {className: "board parts"},
+      h("div", {className: "tools"},
+        choice("group", t("usage.split"), GROUPS.map(g => [g, t(`group.${g}`)]), f.group,
+          v => changed(() => { f.group = v; limits = {}; })),
+        select("measure", t("usage.measure"), MEASURES.map(m => [m, t(`measure.${m}`)]), f.measure,
+          v => changed(() => { f.measure = v; })),
+        choice("days", t("usage.period"), periods, f.days, v => changed(() => { f.days = v; }))),
+      read,
+      h("div", {onpointerleave: () => tell(view.block)}, drawn,
+        h("div", {className: "part ticks", "aria-hidden": "true"}, h("div", {}), h("div", {className: "blocks"}, ticks))),
+      h("div", {className: "foot"}, legend([["dash", t("usage.key_median", {value: short(median)})],
+        n < 14 && ["soft", t("usage.key_before")], ["", t("usage.key_scale")]]), more));
+  }
+
+  /* The highest day against a common one, and the projects that changed the most in a week. */
+  function unusual(all, median) {
+    const i = all.indexOf(Math.max(...all)), found = [];
+    const projects = days.by.project.map(r => ({name: keyName("project", r.key), r: r[f.measure]}));
+    if (median && all[i] >= 1.5 * median) {
+      const top = projects.reduce((a, b) => b.r[i] > a.r[i] ? b : a);
+      found.push([t("usage.high", {day: day(end(i)), times: format.compact.format(all[i] / median)}),
+        t("usage.high_sub", {value: short(all[i]), project: top.name, share: part(top.r[i], all[i])})]);
+    }
+    const moved = projects.map(p => ({name: p.name, now: sum(p.r.slice(7)), before: sum(p.r.slice(0, 7))}))
+      .filter(p => p.now !== p.before);
+    for (const p of moved.sort((a, b) => Math.abs(b.now - b.before) - Math.abs(a.now - a.before)).slice(0, 3))
+      found.push([`${p.name}: ${compared(p.now, p.before)}`,
+        t("usage.moved_sub", {now: short(p.now), before: short(p.before)})]);
+    const item = ([title, sub]) => h("li", {}, h("h3", {}, title), h("p", {className: "sub"}, sub));
+    return h("section", {}, h("h2", {}, t("usage.unusual")),
+      found.length ? h("ul", {className: "found"}, found.map(item)) : h("p", {className: "sub"}, t("usage.usual")));
+  }
+  /* Of the period shown, which ends at the last refresh as the totals do. */
+  const unsaid = last => {
+    const [unassigned, conflicts, partial] = ["unassigned", "conflicts", "partial_sessions"].map(k => last(days.coverage[k]));
+    const {notes, without_id: skipped} = D.usage[0].coverage;
+    return h("section", {}, h("h2", {}, t("usage.limits")), h("ul", {className: "found sub"},
+      [...notes.map(said), t("usage.unassigned", {n: unassigned}), conflicts && t("usage.conflicts", {n: conflicts}),
+        skipped && t("usage.without_id", {n: skipped}), partial && t("usage.partial", {n: partial})]
+        .filter(Boolean).map(text => h("li", {}, coded(text)))));
+  };
+  const table = (all, rows) => {
+    const open = box.querySelector("details[open]"), title = t("usage.table");
+    const first = h("tr", {}, h("th", {scope: "col"}, t("usage.until")), all.map((_, i) => h("th", {scope: "col"}, day(end(i)))));
+    const line = p => h("tr", {}, h("th", {scope: "row"}, p.name),
+      p.r.map(v => h("td", {title: format.number.format(v)}, short(v))));
+    const made = fold("table", title, h("div", {className: "scroll", tabIndex: 0, role: "group", "aria-label": title},
+      h("table", {}, h("thead", {}, first), h("tbody", {}, [{name: t("usage.all"), r: all}, ...rows].map(line)))));
+    made.open = !!open;
+    return made;
+  };
   render();
-  return [h("div", {className: "tools"},
-    choice("days", t("usage.period"), D.usage.map(u => [String(u.days), u.days === 1 ? t("usage.day") : t("usage.days", {n: u.days})])),
-    choice("measure", t("usage.compare"), MEASURES.map(k => [k, t(`measure.${k}`)]))),
-    h("p", {className: "small muted"}, t("usage.read", {when: when(D.usage_coverage.refreshed_at)})), body,
-    D.export ? null : command("claude-relay observe refresh")];
+  return [box];
 }
 
 /* The page. Its frame is made once, so the language selector keeps the focus; draw() fills it in the page's language. */
-const VIEWS = {overview: [overview, D.attention.length], sessions: [sessions, D.sessions.length],
-  artifacts: [artifacts, D.artifacts.length], usage: [usage, 0]};
+const VIEWS = {overview, sessions, artifacts, usage};
 const main = h("main", {id: "main", tabIndex: -1});
-const made = h("p", {className: "small muted"});
-const languageName = h("span", {});
+const stamp = h("span", {className: "stamp"});
+const update = h("span", {});
+const languageName = h("span", {className: "sr"});
 const selector = h("select", {id: "language", onchange: e => { chosen = e.target.value; speak(chosen); remember(); draw(); }},
   LANGUAGES.map(code => h("option", {value: code, lang: code, selected: code === lang}, t(`language.${code}`))));
 const nav = h("nav", {});
-const old = h("div", {className: "note", hidden: true});
+const old = h("p", {className: "note", hidden: true});
 const notices = h("div", {});
 const footer = h("footer", {});
-app.append(h("div", {className: "wrap"},
-  h("header", {}, h("h1", {}, "claude-relay"), h("div", {className: "row"}, made, h("label", {className: "language"}, languageName, selector))),
-  nav, old, notices, main, footer), toast);
+const bar = h("div", {className: "top"}, h("span", {className: "brand"}, icon("relay"), "claude-relay"), nav,
+  h("div", {className: "right"}, stamp, update, h("label", {}, languageName, selector)));
+app.append(h("header", {}, h("div", {className: "wrap"}, bar, old, notices, head)), main, footer, toast);
 
 function show() {
   const id = VIEWS[location.hash.slice(1)] ? location.hash.slice(1) : "overview";
-  nav.querySelectorAll("a").forEach(a => a.getAttribute("href") === `#${id}` ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
-  main.replaceChildren(...VIEWS[id][0]().flat(9).filter(Boolean));
-  opened = null;
+  for (const a of nav.children)
+    a.getAttribute("href") === `#${id}` ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current");
+  main.replaceChildren(...VIEWS[id]().flat(9).filter(Boolean));
   document.title = `${t(`view.${id}`)} · claude-relay`;
 }
 function age() {
   for (const time of document.querySelectorAll("time")) time.textContent = relative(time.dateTime);
-  const late = Date.now() - new Date(D.generated_at) > 15 * 60000;
-  if (late && old.hidden) old.replaceChildren(t("page.old", {time: full(D.generated_at)}), command("claude-relay dashboard --open") || "");
+  const late = Date.now() - NOW > 15 * 60000;
+  if (late) old.textContent = t("page.old", {time: full(D.generated_at)});
   old.hidden = !late;
+  nowMark.textContent = late ? at(NOW) : t("lane.now", {time: hour(NOW)});
 }
 const problem = w => ({
   source_unreadable: () => w.detail ? t("warning.source", {source: t(`source.${w.detail}`)}) : t("warning.a_source"),
@@ -5482,16 +6147,18 @@ const problem = w => ({
 function draw() {
   const unfolded = new Set([...main.querySelectorAll("details[open]")].map(d => d.dataset.id));
   document.documentElement.lang = lang;
-  made.textContent = `${D.export ? `${t("page.redacted")} · ` : ""}${full(D.generated_at)} (${zone})`;
+  stamp.textContent = D.export ? t("page.redacted") :
+    t("page.stamp", {time: midnight(NOW) === midnight(Date.now()) ? hour(NOW) : at(NOW)});
+  stamp.title = `${full(D.generated_at)} (${zone})`;
+  update.replaceChildren(copyCommand("claude-relay dashboard --open", t("copy.update"), "ghost") || "");
   languageName.textContent = t("page.language");
   nav.setAttribute("aria-label", t("page.views"));
-  nav.replaceChildren(...Object.entries(VIEWS).map(([id, [, n]]) =>
-    h("a", {href: `#${id}`}, t(`view.${id}`), n ? h("span", {className: "count"}, format.number.format(n)) : null)));
-  notices.replaceChildren(...D.warnings.filter(w => w.code !== "watch_stale").map(w => h("div", {className: "note"}, problem(w))));
+  nav.replaceChildren(...Object.keys(VIEWS).map(id => h("a", {href: `#${id}`}, t(`view.${id}`))));
+  const warnings = D.warnings.filter(w => w.code !== "watch_stale");  // that one is in the sentence
+  notices.replaceChildren(...warnings.map(w => h("p", {className: "note"}, problem(w))));
   footer.textContent = t("page.footer", {version: D.relay_version});
   show();
   main.querySelectorAll("details").forEach(d => { d.open = d.open || unfolded.has(d.dataset.id); });
-  old.hidden = true;  // age() writes it again
   age();
 }
 window.addEventListener("hashchange", () => {
@@ -5501,7 +6168,8 @@ window.addEventListener("hashchange", () => {
   window.scrollTo(0, 0);
 });
 draw();
-setInterval(age, 60000);"""
+setInterval(age, 60000);
+"""
 
 
 # ---------------------------------------------------------------------------

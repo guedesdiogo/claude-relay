@@ -432,9 +432,20 @@ claude-relay dashboard --json                 # the same data, for a script
 claude-relay dashboard --export ~/relay.html  # a redacted copy, to read on another device
 ```
 
-One page, `~/.config/claude-relay/dashboard.html`, says which account each session is on, what a new
-terminal would use, which sessions stopped on a limit and whether they went on, and lists the artifacts.
-It is a picture of the moment you ran the command: run it again to update it.
+One page, `~/.config/claude-relay/dashboard.html`, with four views. Each one opens with a sentence that answers
+its question:
+
+- **Timeline:** which account to use now, and where to go if it stops. Each account has a lane, 7 days back and
+  7 ahead: when it was signed in to Claude Desktop, which sessions stopped, until when it is blocked and when its
+  week resets. Below it are what waits for you, with the next step, and each account in detail.
+- **Sessions:** how many wait for you and how many are running. Choose a day, search, or filter by account,
+  project, machine and state.
+- **Artifacts:** how many the account in use, or the one you choose, still needs, in batches by the account that has
+  to share them.
+- **Usage:** the tokens of the last 14 days, by account, project, model, activity, origin or host, and what stood out.
+
+It is a picture of the moment you ran the command: run it again to update it. The page never acts: it copies the
+command, the email or the title you need, and you run or paste it.
 
 The page is in English and in Brazilian Portuguese, and so is its copy for another device. It opens in the
 browser's language, or in the one you set with `claude-relay config language pt-BR` (or `en`). The selector at the
@@ -447,9 +458,11 @@ while with thousands of sessions; the next ones read only what changed.
 What it can and cannot know:
 
 - **Usage** comes only from the status line of `claude-relay run`. Claude Desktop does not report it, so
-  an account used only there shows "Usage unknown", which does not mean it is free. Each value has its age.
+  an account used only there shows "not measured", which does not mean it is free. Each value has its age.
 - **The account of a session** is the one with its newest activity. When several accounts hold the same
   copy, right after a move, it is the one signed in at the time ("likely"), or Unassigned.
+- **When each account was signed in** comes from `watch`, which keeps the last 20 changes. While `watch` is stopped,
+  the page says so and shows only what it last saw.
 - **"Listed to resume"** says only that `watch` put the session in its resume list. It shows as resumed
   after a later reply that is not an error.
 - **A session on a host** is read from Claude Desktop's local copy. When that copy is 10 minutes or more

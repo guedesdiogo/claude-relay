@@ -5,7 +5,19 @@
 - New: the dashboard, and the copy `--export` writes, are also in Brazilian Portuguese. The page opens in the
   browser's language and has a selector that changes it at once and is remembered. `claude-relay config language
   en|pt-BR|auto` sets the one it opens in. Relative times are now written out ("3 hours ago").
-  `--json` did not change.
+- New: the dashboard was redesigned around the questions you ask it. Each view opens with a sentence that answers one:
+  which account to use now and where to go if it stops, how many sessions wait for you, how many artifacts an
+  account still needs, and how many tokens you used and whether that is more than before.
+  - **Timeline** shows a lane for each account, 7 days back and 7 ahead: when it was signed in to Claude Desktop, which
+    sessions stopped, until when it is blocked and when its week resets. Below it are what waits for you with its next
+    step, what comes next, and what happened.
+  - **Sessions** shows the days of the last activity, and a day is a filter. The rows are grouped into pinned, waiting for you,
+    running now and by day.
+  - **Artifacts** shows what each destination has and still needs, in batches by the account that has to share them.
+  - **Usage** shows 14 days, split by account, project, model, activity, origin or host, all at one scale, and says what
+    stood out.
+- `dashboard --json` has two new fields: `sign_ins`, the accounts signed in to Claude Desktop and when, and `usage_days`, the
+  tokens of each of the last 14 blocks of 24 hours. The other fields did not change.
 
 ## 2.9.0 — 2026-12-22
 

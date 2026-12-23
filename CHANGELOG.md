@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.10.0 — 2026-12-23
 
 - New: the dashboard, and the copy `--export` writes, are also in Brazilian Portuguese. The page opens in the
   browser's language and has a selector that changes it at once and is remembered. `claude-relay config language

@@ -16,8 +16,20 @@
   - **Artifacts** shows what each destination has and still needs, in batches by the account that has to share them.
   - **Usage** shows 14 days, split by account, project, model, activity, origin or host, all at one scale, and says what
     stood out.
-- `dashboard --json` has two new fields: `sign_ins`, the accounts signed in to Claude Desktop and when, and `usage_days`, the
-  tokens of each of the last 14 blocks of 24 hours. The other fields did not change.
+- **Changed: `run`, the notification of `watch` and the dashboard name the same next account.** It is the active account while
+  it is free (`claude-relay use NAME`, or the one `run` last moved to), then the one with the least used week, then the ones
+  never measured. `run` and `watch` used to follow the order in which you added the accounts, which now only breaks a tie.
+  - If you kept an account last as a spare, it may now be used first, because its week is the least used. To choose the next
+    account yourself, run `claude-relay use NAME`.
+  - A week that has reset since it was measured counts as 0%.
+  - `watch` no longer names an account at the threshold. It can name one whose token was rejected, after the others:
+    that stops only `claude-relay run`.
+  - An account of Claude Desktop that is not linked to a name is still the last one `watch` names, now as "unlinked" and the
+    start of its id. The dashboard names it too.
+  - An SSH host ranks by the usage measured there, and only after `claude-relay remote install HOST` updates it.
+- `dashboard --json` has three new fields: `sign_ins`, the accounts signed in to Claude Desktop and when; `usage_days`, the
+  tokens of each of the last 14 blocks of 24 hours; and `next_rank` in each account, 1 for the next one and null for one
+  that is left out. `is_next_run` follows the new order. The other fields did not change.
 
 ## 2.9.0 — 2026-12-22
 

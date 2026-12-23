@@ -1,6 +1,6 @@
 # One "next account" everywhere
 
-**State:** proposed on 2026-12-22, waits for the owner's approval. No version bump: the owner asks for the release.
+**State:** approved by the owner on 2026-12-22, option 1 as recommended. No version bump: the owner asks for the release.
 It starts from the new dashboard (PR 46).
 
 **The next account** is the one to go to when the one in use stops. The dashboard names it in its first sentence, `watch`

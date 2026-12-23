@@ -17,7 +17,8 @@ jobs:
       matrix:
         include:
           # Only one macOS job: GitHub is often short of those machines, and a pull request waits for each.
-          # 3.9 is the version shipped with Apple's Command Line Tools, and the one release.yml tests.
+          # It is the only macOS test before a release: release.yml tests on Linux.
+          # 3.9 is the version shipped with Apple's Command Line Tools.
           - os: macos-latest
             python: "3.9"
           # setup-python has no 3.9 build for Ubuntu 26.04 (ubuntu-latest since November 2026)

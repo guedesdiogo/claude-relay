@@ -1,6 +1,6 @@
 # Rank by the usage of every machine
 
-**State:** waiting for the owner's approval. No version bump: the owner asks for the release.
+**State:** approved by the owner on 2026-12-23, as recommended. No version bump: the owner asks for the release.
 
 `claude-relay run` on an SSH host should start on the account that the page and `watch` name on the Mac.
 

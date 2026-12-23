@@ -117,6 +117,15 @@ class WatchHome(FakeHome):
         return subprocess.run([sys.executable, str(CLI), *args], capture_output=True, text=True,
                               env=dict(self.env(), HOME=str(self.remote)))
 
+    def status_line(self, account, run, remote=False, **windows):
+        """Claude Code draws the status line of a `run` on `account`. `windows`: {window: (percentage, resets_at)}."""
+        data = {"rate_limits": {k: {"used_percentage": used, "resets_at": at} for k, (used, at) in windows.items()}}
+        env = dict(self.env(), CLAUDE_RELAY_ACCOUNT=account, CLAUDE_RELAY_RUN=run)
+        r = subprocess.run([sys.executable, str(CLI), "_statusline"], input=json.dumps(data), capture_output=True,
+                           text=True, env=dict(env, HOME=str(self.remote)) if remote else env)
+        if r.returncode:
+            raise AssertionError(r.stdout + r.stderr)
+
     def state(self, remote=False):
         path = (self.remote if remote else self.root) / ".config" / "claude-relay" / "state.json"
         return json.loads(path.read_text()) if path.exists() else {}
@@ -230,6 +239,75 @@ class MergeMarksTests(unittest.TestCase):
                                              "c": {"until": 800, "reason": "w", "since": 400}}})
         self.assertEqual(st["exhausted"]["a"]["until"], 700)
         self.assertEqual(st["exhausted"]["c"]["until"], 900)
+
+
+class MergeUsageTests(unittest.TestCase):
+    """The usage two machines measured, a window at a time."""
+
+    def merged(self, mine, theirs, **times):
+        st = {"usage": mine, "usage_cleared": dict(times.get("cleared") or {})}
+        relay.merge_usage(st, {"usage": theirs, "usage_cleared": times.get("their_cleared") or {}})
+        return st["usage"]
+
+    def week(self, used, resets_at=9000, **more):
+        return {"a": {"seven_day": dict({"used": used, "resets_at": resets_at}, **more)}}
+
+    def assertBothWays(self, mine, theirs, expected):
+        for a, b in ((mine, theirs), (theirs, mine)):
+            once = self.merged(a, b)
+            self.assertEqual({n: {k: w for k, w in u.items() if k != "updated"} for n, u in once.items()}, expected)
+            self.assertEqual(self.merged(once, b), once)
+
+    def test_the_window_that_resets_later_wins(self):
+        self.assertBothWays(self.week(90, 9000, at=500), self.week(5, 9600, at=400), self.week(5, 9600, at=400))
+
+    def test_the_higher_percentage_wins_in_the_same_window(self):
+        # An idle session writes an old value with a new time.
+        self.assertBothWays(self.week(60, at=100), self.week(20, at=500), self.week(60, at=100))
+        self.assertBothWays(self.week(60, at=100), self.week(60, at=500), self.week(60, at=500))
+
+    def test_each_window_and_each_account_on_its_own(self):
+        mine = {"a": {"five_hour": {"used": 10, "resets_at": 700, "at": 1}, "seven_day": {"used": 50, "resets_at": 9000, "at": 1}}}
+        theirs = {"a": {"seven_day": {"used": 70, "resets_at": 9000, "at": 2}}, "b": {"five_hour": {"used": 1, "resets_at": 700, "at": 3}}}
+        self.assertBothWays(mine, theirs, {"a": {"five_hour": mine["a"]["five_hour"], "seven_day": theirs["a"]["seven_day"]},
+                                           "b": theirs["b"]})
+
+    def test_a_window_with_no_time_of_its_own_takes_the_accounts(self):
+        old = {"a": {"updated": 300, "seven_day": {"used": 60, "resets_at": 9000}}}  # as before 2.9.0
+        self.assertBothWays(old, self.week(20, at=500), self.week(60, at=300, shared=True))
+        # It still says so after another merge, and when it comes in a reply.
+        self.assertBothWays(self.week(60, at=300, shared=True), {}, self.week(60, at=300, shared=True))
+        w = self.week(60, at=300, shared=True)["a"]
+        self.assertEqual(relay.usage_window(w, "seven_day", 400)["precision"], "shared")
+        self.assertBothWays(self.week(60), {}, self.week(60))  # no time at all
+
+    def test_a_reset_drops_what_was_measured_up_to_it_on_both_sides(self):
+        self.assertEqual(self.merged(self.week(97, at=100), self.week(98, at=200), cleared={"a": 200}), {})
+        self.assertEqual(self.merged(self.week(97, at=100), self.week(98, at=90), their_cleared={"a": 100}), {})
+        self.assertEqual(self.merged(self.week(97, at=100), self.week(3, at=201), cleared={"a": 200}), self.week(3, at=201))
+        self.assertEqual(self.merged(self.week(97), {}, their_cleared={"a": 1}), {})  # no time: older than any reset
+        st = {"usage": {}, "usage_cleared": {"a": 200, "b": 5}}
+        relay.merge_usage(st, {"usage_cleared": {"a": 100, "b": 6}})
+        self.assertEqual(st["usage_cleared"], {"a": 200, "b": 6})
+
+    def test_what_is_not_usage_is_ignored(self):
+        good = self.week(60, at=100)
+        for bad in (None, "x", {"a": None}, {"a": "x"}, {"a": {"seven_day": None}}, {"a": {"seven_day": [1]}},
+                    self.week("99"), self.week(None), self.week(True)):
+            with self.subTest(bad):
+                self.assertBothWays(good, bad, good) if isinstance(bad, dict) else self.assertEqual(self.merged(good, bad), good)
+        self.assertEqual(self.merged({}, {"a": {"updated": "x", "seven_day": {"used": 5, "resets_at": "x", "at": "x"}}}),
+                         {"a": {"seven_day": {"used": 5, "resets_at": None}}})
+        self.assertEqual(self.merged(good, {}, their_cleared={"a": "x"}), good)
+        st = {"usage": good, "usage_cleared": {}}
+        relay.merge_usage(st, {"usage_cleared": ["a"]})
+        self.assertEqual(st, {"usage": good, "usage_cleared": {}})
+
+    def test_the_dicts_it_is_given_do_not_change(self):
+        mine, theirs = self.week(20, at=100), self.week(60, at=90)
+        account = mine["a"]
+        self.merged(mine, theirs)
+        self.assertEqual((account, theirs), (self.week(20, at=100)["a"], self.week(60, at=90)))
 
 
 class WatchTests(unittest.TestCase):
@@ -393,6 +471,91 @@ class WatchTests(unittest.TestCase):
         self.assertIn("acctA hit its weekly limit", r.stdout)
         self.assertEqual(self.h.state()["exhausted"]["acctA"]["until"], resets)
         self.assertEqual(self.h.state(remote=True)["exhausted"]["acctA"]["until"], resets)
+
+    # What `great` has used of its week, on the Mac and on a host.
+    def usage_on_both_machines(self):
+        """`great` at 97%, measured a minute ago on the Mac; the first pass takes it to the host."""
+        self.week = int(self.now + 5 * 86400)
+        self.h.relay("remote", "add", "devbox")
+        self.h.relay("accounts", "link", "great", "acctG")
+        self.h.write_state({"active": "great", "usage": {"great": {"updated": self.now - 60, "seven_day": {
+            "used": 97.0, "resets_at": self.week, "at": self.now - 60}}}})
+        self.first_pass()
+        self.assertEqual(self.weeks(), (97, 97))
+
+    def weeks(self, passes=0):
+        """`great`'s percentage on the Mac and on the host, after `passes` more passes."""
+        for _ in range(passes):
+            self.first_pass()
+        return tuple(self.h.state(remote=r)["usage"].get("great", {}).get("seven_day", {}).get("used") for r in (False, True))
+
+    def test_reset_on_the_mac_forgets_the_usage_on_the_host(self):
+        self.usage_on_both_machines()
+        self.assertEqual(self.h.relay("reset", "great").returncode, 0)
+        self.assertEqual(self.weeks(), (None, 97))
+        self.assertEqual(self.weeks(passes=2), (None, None))
+        self.h.status_line("great", "r1", remote=True, seven_day=(3, self.week))  # measured after it
+        self.assertEqual(self.weeks(passes=1), (3, 3))
+
+    def test_reset_on_the_host_forgets_the_usage_on_the_mac(self):
+        self.usage_on_both_machines()
+        self.assertEqual(self.h.relay_on_host("reset", "great").returncode, 0)
+        self.assertEqual(self.weeks(passes=2), (None, None))
+        self.h.status_line("great", "r1", seven_day=(3, self.week))
+        self.assertEqual(self.weeks(passes=1), (3, 3))
+
+    def test_reset_during_a_watch_pass_forgets_the_usage(self):
+        self.usage_on_both_machines()
+        (self.h.root / "during-ssh").write_text(f"'{sys.executable}' '{CLI}' reset great\n")
+        self.assertEqual(self.weeks(passes=1), (None, 97))  # the host got what the pass had read before it
+        self.assertEqual(self.weeks(passes=2), (None, None))
+
+    def test_a_status_line_drawn_again_does_not_undo_a_reset(self):
+        self.usage_on_both_machines()
+        self.h.status_line("great", "r1", remote=True, five_hour=(50, self.week), seven_day=(97, self.week))
+        self.assertEqual(self.h.relay("reset", "great").returncode, 0)
+        self.assertEqual(self.weeks(passes=1), (None, None))
+        self.h.status_line("great", "r1", remote=True, seven_day=(97, self.week))  # the 5-hour window ended
+        self.assertEqual(self.weeks(passes=1), (None, None))
+        self.h.status_line("great", "r1", remote=True, seven_day=(98, self.week))  # a reply
+        self.assertEqual(self.weeks(passes=1), (98, 98))
+
+    def test_use_and_a_new_token_keep_the_usage(self):
+        self.usage_on_both_machines()
+        token_file = self.h.root / "great.token"
+        token_file.write_text(TOKEN_G + "\n")
+        for relay_there in (self.h.relay, self.h.relay_on_host):
+            for args in (("accounts", "add", "great", "--token-file", str(token_file)), ("use", "great")):
+                r = relay_there(*args)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.weeks(passes=2), (97, 97))
+
+    def test_a_status_line_writes_only_what_changed(self):
+        def drawn(account, run, **windows):
+            self.h.write_state({})
+            self.h.status_line(account, run, **windows)
+            return {k: w["used"] for k, w in self.h.state().get("usage", {}).get(account, {}).items() if k != "updated"}
+        five, week = int(self.now + 3600), int(self.now + 86400)
+        self.assertEqual(drawn("great", "r1", five_hour=(10, five), seven_day=(40, week)), {"five_hour": 10, "seven_day": 40})
+        self.assertEqual(drawn("great", "r1", five_hour=(10, five), seven_day=(40, week)), {})
+        self.assertEqual(drawn("great", "r1", seven_day=(40, week)), {})
+        self.assertEqual(drawn("great", "r1", five_hour=(12, five), seven_day=(40, week)), {"five_hour": 12})
+        self.assertEqual(drawn("great", "r1", seven_day=(40, week + 86400)), {"seven_day": 40})
+        self.assertEqual(drawn("other", "r1", seven_day=(40, week + 86400)), {"seven_day": 40})  # the run moved
+        self.assertEqual(drawn("other", "r2", seven_day=(40, week + 86400)), {"seven_day": 40})
+
+    def test_an_older_host_takes_part(self):
+        self.usage_on_both_machines()
+        host = self.h.state(remote=True)
+        week = int(self.now + 6 * 86400)
+        host["usage"]["great"] = {"updated": self.now - 30, "seven_day": {"used": 5.0, "resets_at": week}}  # as 2.8.0 writes it
+        self.h.write_state(host, remote=True)
+        self.assertEqual(self.weeks(passes=1), (5, 5))
+        for remote in (False, True):
+            window = relay.usage_window(self.h.state(remote=remote)["usage"]["great"], "seven_day", self.now)
+            self.assertEqual((window["precision"], window["observed_at"]), ("shared", relay.utc(self.now - 30)))
+        self.assertEqual(self.h.relay("reset", "great").returncode, 0)
+        self.assertEqual(self.weeks(passes=2), (None, None))
 
     def test_a_limit_after_a_switch_belongs_to_the_account_the_session_went_on_in(self):
         # A session running when Claude Desktop switched keeps the old account's token until it

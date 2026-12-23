@@ -1,4 +1,5 @@
-"""The next account: `watch`'s notification, the dashboard and `claude-relay run` name the same one, in the same home."""
+"""The next account: `watch`'s notification, the dashboard and `claude-relay run` name the same one, in the same home,
+and `run` on an SSH host too."""
 import json
 import re
 import subprocess
@@ -30,19 +31,14 @@ class ThreeAccounts(WatchHome):
     def __init__(self, active="work", desktop="acct-work", not_linked=()):
         super().__init__()
         self.now = time.time()
-        self.log = self.root / "fake.log"
-        self.log.write_text("")
-        self.extra_env.update(CLAUDE_RELAY_CLAUDE_BIN=str(FAKE), FAKE_LOG=str(self.log), FAKE_SCENARIO="exit")
-        self.relay_home = self.root / ".config" / "claude-relay"
-        tokens = self.relay_home / "tokens"
-        tokens.mkdir(parents=True)
+        self.extra_env.update(CLAUDE_RELAY_CLAUDE_BIN=str(FAKE), FAKE_SCENARIO="exit")
         accounts = [{"name": n, "store": "file"} for n in ("work", "home", "lab")]
         for a in accounts:
-            (tokens / a["name"]).write_text(TOKEN_A)
             if a["name"] not in not_linked:
                 a["desktop_account"] = f"acct-{a['name']}"
         self.config = {"accounts": accounts}
-        (self.relay_home / "config.json").write_text(json.dumps(self.config))
+        self.configure(self.root, self.config)
+        self.host = None
         self.desktop_login(desktop)
         self.add_card(desktop, "org", "S1", last=int(self.now * 1000))
         self.transcript("S1", [limit_entry(self.now - 5, int(self.now + 2 * DAY))], age=1)
@@ -51,12 +47,27 @@ class ThreeAccounts(WatchHome):
                      "watch": {"history": [[self.now - 3600, desktop]], "since": {"local": self.now - 60},
                                "restored": desktop}}
 
-    def week(self, name, used, resets_in=3 * DAY):
-        self.window(name, "seven_day", used, resets_in)
+    def configure(self, machine, config):
+        folder = machine / ".config" / "claude-relay"
+        (folder / "tokens").mkdir(parents=True, exist_ok=True)
+        for a in config["accounts"]:
+            (folder / "tokens" / a["name"]).write_text(TOKEN_A)
+        (folder / "config.json").write_text(json.dumps(config))
 
-    def window(self, name, key, used, resets_in):
-        self.data["usage"].setdefault(name, {"updated": self.now - 60})[key] = {
-            "used": used, "resets_at": int(self.now + resets_in), "at": self.now - 60}
+    def add_host(self):
+        """An SSH host with the same accounts, tokens and active account, and no usage yet."""
+        self.fake_remote_ssh()
+        self.configure(self.remote, self.config)
+        self.configure(self.root, dict(self.config, remotes=["devbox"]))
+        self.host = {"active": self.data["active"], "usage": {}, "exhausted": {}, "cleared": {}}
+
+    def week(self, name, used, resets_in=3 * DAY, **where):
+        self.window(name, "seven_day", used, resets_in, **where)
+
+    def window(self, name, key, used, resets_in, on_host=False, age=60):
+        usage = (self.host if on_host else self.data)["usage"]
+        usage.setdefault(name, {"updated": self.now - age})[key] = {
+            "used": used, "resets_at": int(self.now + resets_in), "at": self.now - age}
 
     def mark(self, name, reason="hit its weekly limit"):
         self.data["exhausted"][name] = {"until": self.now + DAY, "reason": reason, "since": self.now - 600}
@@ -68,6 +79,8 @@ class ThreeAccounts(WatchHome):
 
     def notified(self):
         self.write_state(self.data)
+        if self.host:
+            self.write_state(self.host, remote=True)
         out = self.ok(subprocess.run([sys.executable, "-c", WATCH_ONCE, str(CLI)], capture_output=True, text=True,
                                      env=self.env()))
         notice = next(line for line in out.splitlines() if line.startswith("NOTICE") and "weekly limit until" in line)
@@ -84,12 +97,15 @@ class ThreeAccounts(WatchHome):
     def on_the_page(self):
         return next((name for name, rank in self.ranks().items() if rank == 1), NONE)
 
-    def started(self):
-        r = self.relay("run")
+    def started(self, on_host=False):
+        log = self.root / ("host.log" if on_host else "fake.log")
+        log.write_text("")
+        self.extra_env["FAKE_LOG"] = str(log)
+        r = self.relay_on_host("run") if on_host else self.relay("run")
         if r.returncode == 2 and "no account is available right now" in r.stderr:
             return NONE
         self.ok(r)
-        return next(json.loads(line)["account"] for line in self.log.read_text().splitlines() if '"argv"' in line)
+        return next(json.loads(line)["account"] for line in log.read_text().splitlines() if '"argv"' in line)
 
 
 class SameAccountTests(unittest.TestCase):
@@ -203,6 +219,45 @@ class SameAccountTests(unittest.TestCase):
         h.week("home", 50)
         h.week("lab", 10)
         self.assertNamed(h, "lab")
+
+
+class HostTests(unittest.TestCase):
+    """`run` on an SSH host ranks by what every machine measured, so it starts where the Mac says."""
+
+    def setUp(self):
+        self.h = ThreeAccounts()
+        self.addCleanup(self.h.cleanup)
+        self.h.add_host()
+
+    def assertNamed(self, name):
+        named = {"watch": self.h.notified(), "page": self.h.on_the_page(), "run on the host": self.h.started(on_host=True)}
+        self.assertEqual(named, dict.fromkeys(named, name))
+
+    def test_measured_only_on_the_mac(self):
+        self.h.week("home", 82)
+        self.h.week("lab", 12)
+        self.assertNamed("lab")
+
+    def test_measured_only_on_the_host(self):
+        self.h.week("home", 82, on_host=True)
+        self.h.week("lab", 12, on_host=True)
+        self.assertNamed("lab")
+
+    def test_the_host_used_an_account_further(self):
+        self.h.week("home", 30)
+        self.h.week("home", 90, on_host=True)
+        self.h.week("lab", 60, on_host=True)
+        self.assertNamed("lab")
+
+    def test_at_the_threshold_on_the_mac(self):
+        self.h.week("home", 97)
+        self.assertNamed("lab")
+
+    def test_an_old_value_seen_again_later_does_not_win(self):
+        self.h.week("home", 60, age=3600)
+        self.h.week("lab", 40)
+        self.h.week("home", 20, on_host=True, age=30)
+        self.assertNamed("lab")
 
 
 class RankTests(unittest.TestCase):

@@ -192,6 +192,7 @@ def load_state():
     st.setdefault("usage", {})
     st.setdefault("exhausted", {})
     st.setdefault("cleared", {})  # {name: epoch}: when `reset`, `use` or `accounts add` last cleared its mark
+    st.setdefault("usage_cleared", {})  # {name: epoch}: when `reset` last forgot its usage
     return st
 
 
@@ -376,6 +377,57 @@ def merge_marks(st, other):
         if (isinstance(until, (int, float)) and not stale(name, mark)
                 and until > (exhausted_until(marks.get(name)) or 0)):
             marks[name] = mark if isinstance(mark, dict) else {"until": until, "reason": "hit its limit"}
+
+
+def merge_usage(st, other):
+    """Merge another machine's `usage` and `usage_cleared` into the state `st`, a window at a time. The later
+    `usage_cleared` wins, and what was measured up to it is dropped on both sides. Of the rest, the window that resets
+    later wins and, in the same window, the higher percentage: usage only grows until the reset, and an idle session
+    can report an old value with a new time. No dict is changed in place: `watch_pass` still holds the ones it read."""
+    def entries(value):
+        return value if isinstance(value, dict) else {}
+
+    cleared = {}
+    for side in (st, other):
+        for name, at in entries(side.get("usage_cleared")).items():
+            if (number(at) or 0) > cleared.get(name, 0):
+                cleared[name] = at
+
+    def measured(account, name, key):
+        """The window as it is kept, or None. One with no time of its own (before 2.9.0) takes the account's."""
+        w = entries(account.get(key))
+        used, own = number(w.get("used")), number(w.get("at"))
+        at = own or number(account.get("updated")) or 0
+        if used is None or (name in cleared and at <= cleared[name]):
+            return None
+        window = {"used": used, "resets_at": number(w.get("resets_at"))}
+        if at:
+            window["at"] = at
+            if w.get("shared") or not own:
+                window["shared"] = True
+        return window
+
+    mine, theirs, merged = entries(st.get("usage")), entries(other.get("usage")), {}
+    for name in [*mine, *(n for n in theirs if n not in mine)]:
+        here, there = entries(mine.get(name)), entries(theirs.get(name))
+        windows = {}
+        for key, _ in WINDOWS:
+            found = [w for w in (measured(here, name, key), measured(there, name, key)) if w]
+            if found:  # on a tie, the one here
+                windows[key] = max(found, key=lambda w: (w["resets_at"] or 0, w["used"], w.get("at", 0)))
+        if windows:
+            kept = {"updated": here["updated"]} if "updated" in here else {}
+            merged[name] = {**kept, **windows}
+    st["usage"], st["usage_cleared"] = merged, cleared
+
+
+SHARED_STATE = ("exhausted", "cleared", "usage", "usage_cleared")  # what `watch` keeps the same on every machine
+
+
+def merge_state(st, other):
+    """Merge what another machine knows about the accounts: its marks and its usage."""
+    merge_marks(st, other)
+    merge_usage(st, other)
 
 
 def clear_mark(st, name):
@@ -767,6 +819,7 @@ def cmd_reset(args):
         names = [args.name] if args.name else accounts + list(st["usage"].keys()) + list(st["exhausted"].keys())
         for n in names:
             st["usage"].pop(n, None)
+            st["usage_cleared"][n] = time.time()
             clear_mark(st, n)
     update_state(upd)
     say("Forgot the recorded usage; accounts will be tried again.", "green")
@@ -1189,17 +1242,24 @@ def internal_statusline():
     cfg = load_config()
     threshold = cfg["threshold"]
     rl = data.get("rate_limits") if isinstance(data, dict) else None
-    crossed = None
+    crossed, limits = None, {}
     if account and isinstance(rl, dict):
-        snap = {"updated": time.time()}
+        now, snap = time.time(), {}
+        written = load_run(run_id).get("limits") if run_id else None
+        written = written if isinstance(written, dict) else {}
         for key, label in WINDOWS:
             w = rl.get(key)
             if isinstance(w, dict) and w.get("used_percentage") is not None:
                 used = float(w["used_percentage"])
-                snap[key] = {"used": used, "resets_at": w.get("resets_at"), "at": snap["updated"]}
+                limit = [account, used, w.get("resets_at")]
+                if written.get(key) != limit:  # Claude Code also draws an old value again, with no new reply
+                    limits[key] = limit
+                    snap[key] = {"used": used, "resets_at": w.get("resets_at"), "at": now}
                 if threshold < 100 and used >= threshold and crossed is None:
                     crossed = f"reached {used:.0f}% of its {label} window"
-        update_state(lambda st: st["usage"].__setitem__(account, {**(st["usage"].get(account) or {}), **snap}))
+        if snap:
+            update_state(lambda st: st["usage"].__setitem__(
+                account, {**(st["usage"].get(account) or {}), "updated": now, **snap}))
     run = {}
     if run_id:
         sid = data.get("session_id") if isinstance(data, dict) else None
@@ -1207,6 +1267,8 @@ def internal_statusline():
         def upd(r):
             if sid:
                 r["session_id"] = sid
+            if limits:
+                r["limits"] = {**written, **limits}
             if crossed and not r.get("pending") and not r.get("request"):
                 r["pending"] = crossed
         run = update_run(run_id, upd)
@@ -2494,8 +2556,8 @@ def scan_transcripts(projects_root, since, check=(), turns=False):
 
 def internal_sync(payload):
     """Run on an SSH host by `watch`, which pipes this script to `python3 -`: take the Mac's
-    `exhausted` marks and `cleared` times (and the account to prefer), then report this host's
-    transcripts, marks and cleared times."""
+    `exhausted` marks and usage, with the times they were cleared (and the account to prefer), then
+    report this host's transcripts and the same fields."""
     try:
         p = json.loads(payload)
     except Exception:
@@ -2503,7 +2565,7 @@ def internal_sync(payload):
     cfg = load_config()
 
     def upd(st):
-        merge_marks(st, p)
+        merge_state(st, p)
         if p.get("active") and find_account(cfg, p["active"]):
             st["active"] = p["active"]
         if p.get("desktop"):
@@ -2530,7 +2592,7 @@ def internal_sync(payload):
             d["emails"] = a.get("emails") if isinstance(a.get("emails"), dict) else {}
             merge_shared(d, a.get("shared"))
         out["artifacts_shared"] = save_artifacts(upd_artifacts)["shared"]
-    out["exhausted"], out["cleared"] = st["exhausted"], st["cleared"]
+    out.update({key: st[key] for key in SHARED_STATE})
     sys.stdout.write(json.dumps(out) + "\n")
     return 0
 
@@ -2781,12 +2843,13 @@ def watch_pass(cfg):
         arts = None
 
     # SSH hosts first: Claude Desktop may keep a local copy of a remote session's transcript.
-    merged = {"exhausted": dict(st["exhausted"]), "cleared": dict(st["cleared"])}
+    merged = {**{key: st[key] for key in SHARED_STATE},
+              "exhausted": dict(st["exhausted"]), "cleared": dict(st["cleared"])}
     marks, cleared = merged["exhausted"], merged["cleared"]
     results, unreachable = {}, []
     for host in cfg.get("remotes") or []:
-        payload = {"since": max(0, (since.get(host) or now) - SCAN_OVERLAP), "exhausted": st["exhausted"],
-                   "cleared": st["cleared"], "check": check.get(host, [])}
+        payload = {"since": max(0, (since.get(host) or now) - SCAN_OVERLAP), "check": check.get(host, []),
+                   **{key: st[key] for key in SHARED_STATE}}
         if active:
             payload["active"] = active
         if account:
@@ -2811,7 +2874,7 @@ def watch_pass(cfg):
                 save_artifacts(lambda d: merge_shared(d, areply["artifacts_shared"]))
             except Exception as e:
                 wsay(f"Could not save {host}'s artifact marks: {e!r}", "yellow")
-        merge_marks(merged, reply)
+        merge_state(merged, reply)
     results["local"] = scan_transcripts(DEFAULT_PROJECTS, max(0, (since.get("local") or now) - SCAN_OVERLAP),
                                         check.get("local", []), due)
     since["local"] = now
@@ -2891,7 +2954,7 @@ def watch_pass(cfg):
         wsay(msg, "yellow")
         if owner == account:
             after = load_state()  # as this pass will leave it, so the dashboard names the same account
-            merge_marks(after, merged)
+            merge_state(after, merged)
             if active and find_account(cfg, active):
                 after["active"] = active
             nxt = next(iter(next_accounts(cfg, after, desktop=desktop_key(cfg, account),
@@ -2990,7 +3053,7 @@ def watch_pass(cfg):
         write_claude_env(cfg, desktop_key(cfg, account))
 
     def upd(s):
-        merge_marks(s, merged)  # against the state as it is now: a `reset` during this pass still wins
+        merge_state(s, merged)  # against the state as it is now: a `reset` during this pass still wins
         if active and find_account(cfg, active):
             s["active"] = active
         if account:  # `run` here follows it
@@ -3759,7 +3822,7 @@ def live_runs():
 
 
 def usage_window(usage, key, now):
-    """One usage window as the status line last saw it. `precision` says whether its time is its own
+    """One usage window as the status line first saw its value. `precision` says whether its time is its own
     ("window") or the account's ("shared", from versions that kept one time for both windows)."""
     w = usage.get(key) if isinstance(usage.get(key), dict) else {}
     used, resets, at = number(w.get("used")), number(w.get("resets_at")), number(w.get("at"))
@@ -3767,7 +3830,8 @@ def usage_window(usage, key, now):
         return {"state": "never", "used": None, "resets_at": None, "observed_at": None, "precision": None}
     over = bool(resets and resets <= now)
     return {"state": "reset" if over else "measured", "used": None if over else used, "resets_at": utc(resets),
-            "observed_at": utc(at or number(usage.get("updated"))), "precision": "window" if at else "shared"}
+            "observed_at": utc(at or number(usage.get("updated"))),
+            "precision": "window" if at and not w.get("shared") else "shared"}
 
 
 def account_label(cfg, account):

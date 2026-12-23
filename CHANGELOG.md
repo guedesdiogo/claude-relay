@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Changed: `run` on an SSH host starts on the account that the Mac names.** `watch` now shares the usage each machine
+  measured, both ways, as it does with the limits. An SSH host ranks by the usage measured on every machine that `watch`
+  reaches, and only after `claude-relay remote install HOST` updates it.
+  - An account at the threshold on one machine is skipped on all of them, and the page and `accounts list` on the Mac also
+    show what a host measured.
+  - Of two values for the same window, the higher one stays until the window resets.
+  - `claude-relay reset NAME` forgets the usage on every machine. On a host with 2.10.0 or older, `reset` does not hold: type
+    it on the Mac, and update the host with `claude-relay remote install HOST`. Until then, a session left open there can
+    bring the old usage back to every machine.
+- Fixed: a session left open no longer undoes a `reset` when Claude Code draws its status line again with the same usage.
+  A value is recorded when it changes, so the age the page shows is since it was first seen.
+
 ## 2.10.0 — 2026-12-23
 
 - New: the dashboard, and the copy `--export` writes, are also in Brazilian Portuguese. The page opens in the

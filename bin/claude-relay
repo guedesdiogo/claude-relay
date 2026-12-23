@@ -5546,7 +5546,9 @@ const nowMark = h("b", {css: left(NOW)});
 
 function opening() {
   const {current, next, blocked, kind} = answer(), name = a => strong(accountName(a.name));
-  const [first, then] = blocked, other = blocked.find(a => a !== current && atLimit(a));
+  const [first, then] = blocked;
+  // One that is free but left out (it may be the one in use, with no name) could be used before any blocked one is back.
+  const other = !D.accounts.some(a => a.configured && !inUse(a) && free(a)) && blocked.find(a => a !== current && atLimit(a));
   const known = {
     none: () => [t("say.no_account"), t("say.no_account_sub"), copyCommand("claude-relay accounts add <name>")],
     run: () => [t("say.run", {account: name(next)}), t("say.run_sub"),
